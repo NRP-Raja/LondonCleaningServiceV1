@@ -1,4 +1,5 @@
 import * as bookingModel from '../models/bookingModel.js';
+import * as idempotencyModel from '../models/idempotencyModel.js';
 import * as workflowService from '../services/workflowService.js';
 import { enrichCustomerBooking } from './publicBookingController.js';
 import {
@@ -10,11 +11,24 @@ import {
 
 const PAST_STATUSES = new Set(['completed', 'cancelled']);
 
-function assertCustomerOwnsBooking(rawId, customerId) {
+function extractIdempotencyKey(req) {
+  const primary = req.get('Idempotency-Key');
+  if (primary !== undefined) return primary;
+  const secondary = req.get('X-Idempotency-Key');
+  if (secondary !== undefined) return secondary;
+  return null;
+}
+
+function parseBookingId(rawId) {
   const bookingId = Number(rawId);
   if (!Number.isInteger(bookingId) || bookingId <= 0) {
     throw new AppError(400, 'INVALID_ID', 'Invalid booking identifier.');
   }
+  return bookingId;
+}
+
+function assertCustomerOwnsBooking(rawId, customerId) {
+  const bookingId = parseBookingId(rawId);
 
   const booking = bookingModel.findBookingById(bookingId);
   if (!booking) {
@@ -63,24 +77,38 @@ export const getCustomerBooking = asyncHandler(async (req, res) => {
 });
 
 export const cancelCustomerBooking = asyncHandler(async (req, res) => {
-  const booking = assertCustomerOwnsBooking(req.params.id, req.user.id);
+  const bookingId = parseBookingId(req.params.id);
+  const idempotencyKey = idempotencyModel.normalizeIdempotencyKey(
+    extractIdempotencyKey(req)
+  );
   const reason = String(req.body?.reason ?? '').trim();
+  const expectedVersion =
+    req.body?.expected_version ?? req.body?.expectedVersion;
 
-  const { booking: updated, refund } = await workflowService.cancelBooking({
-    bookingId: booking.id,
+  const result = await workflowService.cancelBooking({
+    bookingId,
     actorRole: 'customer',
     actorUser: req.user,
-    reason
+    reason,
+    idempotencyKey,
+    idempotencyScope: `booking:cancel:${bookingId}`,
+    expectedVersion,
+    formatResponse: ({ booking: updated, refund }) => ({
+      booking: enrichCustomerBooking(updated, { includeEvents: true }),
+      refund
+    })
   });
 
-  res.json({
-    booking: enrichCustomerBooking(updated, { includeEvents: true }),
-    refund
-  });
+  if (result.replayed) {
+    res.set('X-Idempotency-Replayed', 'true');
+    return res.status(result.statusCode || 200).json(result.responseBody);
+  }
+
+  res.json(result.responseBody);
 });
 
 export const rescheduleCustomerBooking = asyncHandler(async (req, res) => {
-  const booking = assertCustomerOwnsBooking(req.params.id, req.user.id);
+  const bookingId = parseBookingId(req.params.id);
   const scheduledDate = String(
     req.body?.scheduledDate ?? req.body?.scheduled_date ?? ''
   ).trim();
@@ -88,6 +116,8 @@ export const rescheduleCustomerBooking = asyncHandler(async (req, res) => {
     req.body?.scheduledTime ?? req.body?.scheduled_time ?? ''
   ).trim();
   const reason = String(req.body?.reason ?? '').trim();
+  const expectedVersion =
+    req.body?.expected_version ?? req.body?.expectedVersion;
 
   if (!isValidDateString(scheduledDate)) {
     throw new AppError(
@@ -104,13 +134,14 @@ export const rescheduleCustomerBooking = asyncHandler(async (req, res) => {
     );
   }
 
-  const updated = await workflowService.rescheduleBooking({
-    bookingId: booking.id,
+  const { booking: updated } = await workflowService.rescheduleBooking({
+    bookingId,
     actorRole: 'customer',
     actorUser: req.user,
     scheduledDate,
     scheduledTime,
-    reason
+    reason,
+    expectedVersion
   });
 
   res.json({

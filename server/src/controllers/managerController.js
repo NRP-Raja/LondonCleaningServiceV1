@@ -7,6 +7,9 @@ import * as bookingModel from '../models/bookingModel.js';
 import * as availabilityModel from '../models/availabilityModel.js';
 import * as paymentModel from '../models/paymentModel.js';
 import * as jobReportModel from '../models/jobReportModel.js';
+import * as idempotencyModel from '../models/idempotencyModel.js';
+import * as assignmentModel from '../models/assignmentModel.js';
+import * as auditModel from '../models/auditModel.js';
 import * as paymentService from '../services/paymentService.js';
 import * as exportService from '../services/exportService.js';
 import * as workflowService from '../services/workflowService.js';
@@ -24,6 +27,14 @@ import {
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const VALID_EMPLOYMENT_STATUSES = ['available', 'on_job', 'off_duty', 'inactive'];
 const VALID_REPORT_STATUSES = ['open', 'reviewed', 'resolved'];
+
+function extractIdempotencyKey(req) {
+  const primary = req.get('Idempotency-Key');
+  if (primary !== undefined) return primary;
+  const secondary = req.get('X-Idempotency-Key');
+  if (secondary !== undefined) return secondary;
+  return null;
+}
 
 function parseId(raw, label = 'Resource') {
   const num = Number(raw);
@@ -492,6 +503,8 @@ export const getBookingDetail = asyncHandler(async (req, res) => {
   const booking = bookingModel.toManagerBookingView(row);
   const events = bookingModel.listBookingEvents(bookingId);
   const reports = jobReportModel.listReports({ bookingId });
+  const refunds = paymentModel.listRefundsForBooking(bookingId);
+  const assignments = assignmentModel.listAssignmentsForBooking(bookingId);
 
   const cleaners = userModel.listCleanersWithProfiles();
   const candidateCleaners = cleaners
@@ -541,6 +554,8 @@ export const getBookingDetail = asyncHandler(async (req, res) => {
     booking,
     events,
     reports,
+    refunds,
+    assignments,
     candidate_cleaners: candidateCleaners
   });
 });
@@ -550,12 +565,21 @@ export const assignCleanerToBooking = asyncHandler(async (req, res) => {
   const rawCleanerId = req.body?.cleaner_id ?? req.body?.cleanerId;
   const cleanerId = parseId(rawCleanerId, 'Cleaner');
   const force = Boolean(req.body?.force);
+  const overrideReason =
+    req.body?.override_reason ??
+    req.body?.overrideReason ??
+    req.body?.reason ??
+    null;
+  const expectedVersion =
+    req.body?.expected_version ?? req.body?.expectedVersion;
 
-  const updated = workflowService.assignCleaner({
+  const { booking: updated } = workflowService.assignCleaner({
     bookingId,
     cleanerId,
     actorUser: req.user,
-    force
+    force,
+    overrideReason,
+    expectedVersion
   });
 
   res.json({
@@ -565,7 +589,12 @@ export const assignCleanerToBooking = asyncHandler(async (req, res) => {
 
 export const cancelBooking = asyncHandler(async (req, res) => {
   const bookingId = parseId(req.params.id, 'Booking');
+  const idempotencyKey = idempotencyModel.normalizeIdempotencyKey(
+    extractIdempotencyKey(req)
+  );
   const reason = req.body?.reason ? String(req.body.reason).trim() : '';
+  const expectedVersion =
+    req.body?.expected_version ?? req.body?.expectedVersion;
   const rawOverride =
     req.body?.override_refund_percent ?? req.body?.overrideRefundPercent;
 
@@ -587,13 +616,22 @@ export const cancelBooking = asyncHandler(async (req, res) => {
     actorRole: 'manager',
     actorUser: req.user,
     reason,
-    overrideRefundPercent
+    overrideRefundPercent,
+    idempotencyKey,
+    idempotencyScope: `booking:cancel:${bookingId}`,
+    expectedVersion,
+    formatResponse: ({ booking, refund }) => ({
+      booking: bookingModel.toManagerBookingView(booking),
+      refund
+    })
   });
 
-  res.json({
-    booking: bookingModel.toManagerBookingView(result.booking),
-    refund: result.refund
-  });
+  if (result.replayed) {
+    res.set('X-Idempotency-Replayed', 'true');
+    return res.status(result.statusCode || 200).json(result.responseBody);
+  }
+
+  res.json(result.responseBody);
 });
 
 export const rescheduleBooking = asyncHandler(async (req, res) => {
@@ -603,6 +641,12 @@ export const rescheduleBooking = asyncHandler(async (req, res) => {
   const scheduledTime =
     req.body?.scheduled_time ?? req.body?.scheduledTime ?? '';
   const reason = req.body?.reason ? String(req.body.reason).trim() : '';
+  const force = Boolean(req.body?.force);
+  const unassignOnConflict = Boolean(
+    req.body?.unassign_on_conflict ?? req.body?.unassignOnConflict
+  );
+  const expectedVersion =
+    req.body?.expected_version ?? req.body?.expectedVersion;
 
   if (!isValidDateString(scheduledDate)) {
     throw new AppError(
@@ -619,17 +663,24 @@ export const rescheduleBooking = asyncHandler(async (req, res) => {
     );
   }
 
-  const updated = workflowService.rescheduleBooking({
-    bookingId,
-    actorRole: 'manager',
-    actorUser: req.user,
-    scheduledDate,
-    scheduledTime,
-    reason
-  });
+  const { booking: updated, unassignedCleanerId } =
+    workflowService.rescheduleBooking({
+      bookingId,
+      actorRole: 'manager',
+      actorUser: req.user,
+      scheduledDate,
+      scheduledTime,
+      reason,
+      force,
+      unassignOnConflict,
+      expectedVersion
+    });
 
   res.json({
-    booking: bookingModel.toManagerBookingView(updated)
+    booking: bookingModel.toManagerBookingView(updated),
+    ...(unassignedCleanerId
+      ? { unassigned_cleaner_id: unassignedCleanerId }
+      : {})
   });
 });
 
@@ -1242,12 +1293,17 @@ export const updateCleaner = asyncHandler(async (req, res) => {
 
 export const updateCleanerAvailability = asyncHandler(async (req, res) => {
   const cleanerId = parseId(req.params.id, 'Cleaner');
-  const cleaner = userModel.findCleanerWithProfile(cleanerId);
-  if (!cleaner) {
-    throw new AppError(404, 'CLEANER_NOT_FOUND', 'Cleaner account not found.');
-  }
-
   const action = req.body?.action;
+  const force = Boolean(req.body?.force);
+  const overrideReason =
+    req.body?.override_reason ??
+    req.body?.overrideReason ??
+    req.body?.reason ??
+    null;
+
+  let normalizedOverride = null;
+  let deleteSlotId = null;
+  let normalizedSlots = null;
 
   if (action === 'add_override') {
     const specificDate =
@@ -1287,18 +1343,18 @@ export const updateCleanerAvailability = asyncHandler(async (req, res) => {
       );
     }
 
-    availabilityModel.addAvailabilitySlot({
-      cleanerId,
-      dayOfWeek: null,
-      specificDate,
-      startTime,
-      endTime,
-      isAvailable: isAvailable ? 1 : 0,
+    normalizedOverride = {
+      specific_date: specificDate,
+      start_time: startTime,
+      end_time: endTime,
+      is_available: isAvailable ? 1 : 0,
       notes
-    });
+    };
   } else if (action === 'delete_slot') {
-    const slotId = parseId(req.body?.slotId ?? req.body?.id, 'Availability slot');
-    availabilityModel.deleteAvailabilitySlot(slotId, cleanerId);
+    deleteSlotId = parseId(
+      req.body?.slotId ?? req.body?.id,
+      'Availability slot'
+    );
   } else {
     const rawSlots =
       req.body?.slots ?? req.body?.weeklySlots ?? req.body?.weekly_slots;
@@ -1310,7 +1366,7 @@ export const updateCleanerAvailability = asyncHandler(async (req, res) => {
       );
     }
 
-    const normalizedSlots = rawSlots.map((slot) => {
+    normalizedSlots = rawSlots.map((slot) => {
       const dayOfWeek = Number(slot.day_of_week ?? slot.dayOfWeek);
       const startTime = String(slot.start_time ?? slot.startTime ?? '').trim();
       const endTime = String(slot.end_time ?? slot.endTime ?? '').trim();
@@ -1354,13 +1410,83 @@ export const updateCleanerAvailability = asyncHandler(async (req, res) => {
         notes: slot.notes ? String(slot.notes).trim() : null
       };
     });
-
-    availabilityModel.replaceWeeklyAvailability(cleanerId, normalizedSlots);
   }
+
+  const slots = withTransaction(() => {
+    const cleaner = userModel.findCleanerWithProfile(cleanerId);
+    if (!cleaner) {
+      throw new AppError(404, 'CLEANER_NOT_FOUND', 'Cleaner account not found.');
+    }
+
+    const conflicts =
+      availabilityModel.findConflictingBookingsForAvailabilityChange({
+        cleanerId,
+        weeklySlots: normalizedSlots,
+        blockedOverride: normalizedOverride,
+        deleteSlotId
+      });
+
+    if (conflicts.length > 0 && !force) {
+      const refs = conflicts.map((c) => c.reference_code).join(', ');
+      throw new AppError(
+        409,
+        'AVAILABILITY_CONFLICT',
+        `Availability update conflicts with active assigned booking(s): ${refs}.`,
+        {
+          conflicting_bookings: conflicts,
+          booking_references: conflicts.map((c) => c.reference_code)
+        }
+      );
+    }
+
+    const beforeSlots =
+      conflicts.length > 0 && force
+        ? availabilityModel.listAvailabilityForCleaner(cleanerId)
+        : null;
+
+    if (action === 'add_override') {
+      availabilityModel.addAvailabilitySlot({
+        cleanerId,
+        dayOfWeek: null,
+        specificDate: normalizedOverride.specific_date,
+        startTime: normalizedOverride.start_time,
+        endTime: normalizedOverride.end_time,
+        isAvailable: normalizedOverride.is_available,
+        notes: normalizedOverride.notes
+      });
+    } else if (action === 'delete_slot') {
+      availabilityModel.deleteAvailabilitySlot(deleteSlotId, cleanerId);
+    } else {
+      availabilityModel.replaceWeeklyAvailability(cleanerId, normalizedSlots);
+    }
+
+    const afterSlots = availabilityModel.listAvailabilityForCleaner(cleanerId);
+
+    if (conflicts.length > 0 && force) {
+      auditModel.recordAuditLog({
+        actorUserId: req.user.id,
+        actorRole: 'manager',
+        action: 'cleaner.availability_forced',
+        targetType: 'cleaner',
+        targetId: cleanerId,
+        beforeState: beforeSlots,
+        afterState: afterSlots,
+        reason: overrideReason ? String(overrideReason).trim() : null,
+        metadata: {
+          cleaner_id: cleanerId,
+          change_action: action || 'replace_weekly',
+          force: true,
+          conflicting_bookings: conflicts
+        }
+      });
+    }
+
+    return afterSlots;
+  });
 
   res.json({
     cleaner_id: cleanerId,
-    slots: availabilityModel.listAvailabilityForCleaner(cleanerId)
+    slots
   });
 });
 
@@ -1560,12 +1686,11 @@ export const getFinancials = asyncHandler(async (req, res) => {
 
 export const refundPaymentById = asyncHandler(async (req, res) => {
   const paymentId = parseId(req.params.id, 'Payment');
-  const payment = paymentModel.findPaymentById(paymentId);
-  if (!payment) {
-    throw new AppError(404, 'PAYMENT_NOT_FOUND', 'Payment record not found.');
-  }
+  const idempotencyKey = idempotencyModel.normalizeIdempotencyKey(
+    extractIdempotencyKey(req)
+  );
+  const idempotencyScope = `payment:refund:${paymentId}`;
 
-  const booking = bookingModel.findBookingById(payment.booking_id);
   const reason = req.body?.reason
     ? String(req.body.reason).trim()
     : 'Manager manual refund';
@@ -1580,18 +1705,112 @@ export const refundPaymentById = asyncHandler(async (req, res) => {
     amountPence = Math.round(Number(rawGbp) * 100);
   }
 
-  const refundResult = paymentService.refundPayment({
-    payment,
-    amountPence,
-    reason
-  });
+  const rawExpectedVersion =
+    req.body?.expected_version ?? req.body?.expectedVersion;
+  let expectedVersion;
+  if (
+    rawExpectedVersion !== undefined &&
+    rawExpectedVersion !== null &&
+    rawExpectedVersion !== ''
+  ) {
+    const parsedVersion = Number(rawExpectedVersion);
+    if (!Number.isInteger(parsedVersion) || parsedVersion < 1) {
+      throw new AppError(
+        400,
+        'INVALID_VERSION',
+        'expected_version must be a positive integer.'
+      );
+    }
+    expectedVersion = parsedVersion;
+  }
 
-  const updatedPayment = withTransaction(() => {
-    const savedPayment = paymentModel.updatePayment(payment.id, {
-      status: refundResult.status,
-      refunded_amount_pence: refundResult.refundedAmountPence,
-      refund_reason: refundResult.refundReason,
-      refunded_at: refundResult.refundedAt
+  const requestHash = idempotencyKey
+    ? idempotencyModel.computeRequestHash({
+        paymentId,
+        amountPence: amountPence ?? null,
+        reason,
+        expectedVersion: expectedVersion ?? null
+      })
+    : null;
+
+  const txResult = withTransaction(() => {
+    const payment = paymentModel.findPaymentById(paymentId);
+    if (!payment) {
+      throw new AppError(404, 'PAYMENT_NOT_FOUND', 'Payment record not found.');
+    }
+
+    if (idempotencyKey) {
+      const existingRecord = idempotencyModel.findValidIdempotencyRecord(
+        idempotencyScope,
+        idempotencyKey
+      );
+      if (existingRecord) {
+        if (existingRecord.request_hash !== requestHash) {
+          throw new AppError(
+            409,
+            'IDEMPOTENCY_KEY_CONFLICT',
+            'This Idempotency-Key was already used with a different refund payload.'
+          );
+        }
+        return {
+          replayed: true,
+          statusCode: existingRecord.status_code,
+          responseBody: existingRecord.response_body
+        };
+      }
+    }
+
+    if (
+      expectedVersion !== undefined &&
+      Number(payment.version) !== expectedVersion
+    ) {
+      throw new AppError(
+        409,
+        'CONCURRENT_MODIFICATION',
+        'Payment was modified concurrently. Please refresh and retry.'
+      );
+    }
+
+    const booking = bookingModel.findBookingById(payment.booking_id);
+    const beforePayment = {
+      id: payment.id,
+      booking_id: payment.booking_id,
+      status: payment.status,
+      amount_pence: Number(payment.amount_pence ?? 0),
+      refunded_amount_pence: Number(payment.refunded_amount_pence ?? 0),
+      version: Number(payment.version ?? 1)
+    };
+
+    const refundResult = paymentService.refundPayment({
+      payment,
+      amountPence,
+      reason
+    });
+
+    const savedPayment = paymentModel.updatePayment(
+      payment.id,
+      {
+        status: refundResult.status,
+        refunded_amount_pence: refundResult.refundedAmountPence,
+        refund_reason: refundResult.refundReason,
+        refunded_at: refundResult.refundedAt
+      },
+      {
+        expectedVersion: payment.version,
+        expectedRefundedAmountPence: payment.refunded_amount_pence
+      }
+    );
+
+    const refundRecord = paymentModel.createRefundRecord({
+      paymentId: payment.id,
+      bookingId: payment.booking_id,
+      providerRefundId: refundResult.providerRefundId,
+      amountPence: refundResult.refundIncrementPence,
+      currency: payment.currency || 'GBP',
+      reason: refundResult.refundReason,
+      actorUserId: req.user.id,
+      actorRole: 'manager',
+      idempotencyKey
     });
 
     if (booking) {
@@ -1604,6 +1823,7 @@ export const refundPaymentById = asyncHandler(async (req, res) => {
         toStatus: booking.status,
         metadata: {
           payment_id: payment.id,
+          refund_id: refundRecord.id,
           provider_refund_id: refundResult.providerRefundId,
           refund_increment_pence: refundResult.refundIncrementPence,
           total_refunded_pence: refundResult.refundedAmountPence,
@@ -1612,21 +1832,74 @@ export const refundPaymentById = asyncHandler(async (req, res) => {
       });
     }
 
-    return savedPayment;
+    auditModel.recordAuditLog({
+      actorUserId: req.user.id,
+      actorRole: 'manager',
+      action: 'payment.refund',
+      targetType: 'payment',
+      targetId: payment.id,
+      beforeState: beforePayment,
+      afterState: {
+        id: savedPayment.id,
+        booking_id: savedPayment.booking_id,
+        status: savedPayment.status,
+        amount_pence: Number(savedPayment.amount_pence ?? 0),
+        refunded_amount_pence: Number(savedPayment.refunded_amount_pence ?? 0),
+        version: Number(savedPayment.version ?? 1)
+      },
+      reason: refundResult.refundReason,
+      metadata: {
+        booking_id: payment.booking_id,
+        reference_code: booking?.reference_code ?? null,
+        refund_id: refundRecord.id,
+        provider_refund_id: refundResult.providerRefundId,
+        refund_increment_pence: refundResult.refundIncrementPence,
+        total_refunded_pence: refundResult.refundedAmountPence
+      }
+    });
+
+    const responseBody = {
+      payment: savedPayment,
+      refund: {
+        ...refundResult,
+        refundId: refundRecord.id
+      }
+    };
+
+    if (idempotencyKey) {
+      idempotencyModel.saveIdempotencyRecord({
+        scope: idempotencyScope,
+        key: idempotencyKey,
+        requestHash,
+        statusCode: 200,
+        responseBody
+      });
+    }
+
+    return {
+      replayed: false,
+      statusCode: 200,
+      responseBody,
+      booking,
+      updatedPayment: savedPayment,
+      refundResult
+    };
   });
 
-  if (booking) {
+  if (txResult.replayed) {
+    res.set('X-Idempotency-Replayed', 'true');
+    return res.status(txResult.statusCode || 200).json(txResult.responseBody);
+  }
+
+  if (txResult.booking) {
     notificationService.notifyRefundProcessed(
-      booking,
-      updatedPayment,
-      refundResult.refundIncrementPence
+      txResult.booking,
+      txResult.updatedPayment,
+      txResult.refundResult.refundIncrementPence
     );
   }
 
-  res.json({
-    payment: updatedPayment,
-    refund: refundResult
-  });
+  res.json(txResult.responseBody);
 });
 
 export const listReports = asyncHandler(async (req, res) => {

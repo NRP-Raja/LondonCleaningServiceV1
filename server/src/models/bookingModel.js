@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { queryAll, queryGet, execute, withTransaction } from '../config/db.js';
+import { AppError } from '../middleware/validate.js';
 
 function parseAddons(addonsJson) {
   if (Array.isArray(addonsJson)) return addonsJson;
@@ -95,6 +96,10 @@ export function toCustomerBookingView(row) {
     postcode: row.postcode,
     scheduled_date: row.scheduled_date,
     scheduled_time: row.scheduled_time,
+    original_scheduled_date: row.original_scheduled_date ?? row.scheduled_date,
+    original_scheduled_time: row.original_scheduled_time ?? row.scheduled_time,
+    reschedule_count: Number(row.reschedule_count ?? 0),
+    version: Number(row.version ?? 1),
     estimated_duration_mins: row.estimated_duration_mins,
     cleaning_instructions: row.cleaning_instructions ?? '',
     subtotal_pence: row.subtotal_pence,
@@ -153,6 +158,10 @@ export function toCleanerBookingView(row) {
     postcode: row.postcode,
     scheduled_date: row.scheduled_date,
     scheduled_time: row.scheduled_time,
+    original_scheduled_date: row.original_scheduled_date ?? row.scheduled_date,
+    original_scheduled_time: row.original_scheduled_time ?? row.scheduled_time,
+    reschedule_count: Number(row.reschedule_count ?? 0),
+    version: Number(row.version ?? 1),
     estimated_duration_mins: row.estimated_duration_mins,
     bedrooms: row.bedrooms,
     bathrooms: row.bathrooms,
@@ -179,6 +188,10 @@ export function toManagerBookingView(row) {
   if (!row) return null;
   return {
     ...row,
+    version: Number(row.version ?? 1),
+    original_scheduled_date: row.original_scheduled_date ?? row.scheduled_date,
+    original_scheduled_time: row.original_scheduled_time ?? row.scheduled_time,
+    reschedule_count: Number(row.reschedule_count ?? 0),
     is_guest: Boolean(row.is_guest),
     cleaner_acknowledged: Boolean(row.cleaner_acknowledged),
     customer_name: row.registered_customer_name || row.guest_name || null,
@@ -288,16 +301,29 @@ export function createBooking(data) {
       ? data.addonsJson
       : JSON.stringify(data.addons || []);
 
+  const originalScheduledDate =
+    data.originalScheduledDate ??
+    data.original_scheduled_date ??
+    data.scheduledDate;
+  const originalScheduledTime =
+    data.originalScheduledTime ??
+    data.original_scheduled_time ??
+    data.scheduledTime;
+  const rescheduleCount = Number(
+    data.rescheduleCount ?? data.reschedule_count ?? 0
+  );
+
   const res = execute(
     `INSERT INTO bookings (
       reference_code, customer_id, is_guest, guest_name, guest_email, guest_phone,
       service_id, cleaner_id, status, cleaner_acknowledged,
       bedrooms, bathrooms, square_footage, addons_json,
       address_line1, address_line2, city, postcode,
-      scheduled_date, scheduled_time, estimated_duration_mins, cleaning_instructions,
+      scheduled_date, scheduled_time, original_scheduled_date, original_scheduled_time,
+      reschedule_count, estimated_duration_mins, cleaning_instructions,
       subtotal_pence, vat_pence, total_price_pence,
       cancellation_reason, cancelled_at, completed_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       referenceCode,
       data.customerId ?? null,
@@ -319,6 +345,9 @@ export function createBooking(data) {
       data.postcode,
       data.scheduledDate,
       data.scheduledTime,
+      originalScheduledDate,
+      originalScheduledTime,
+      rescheduleCount,
       data.estimatedDurationMins ?? 120,
       data.cleaningInstructions ?? '',
       data.subtotalPence ?? 0,
@@ -333,7 +362,7 @@ export function createBooking(data) {
   return findBookingById(res.lastInsertRowid);
 }
 
-export function updateBooking(id, fields = {}) {
+export function updateBooking(id, fields = {}, options = {}) {
   const allowed = [
     'customer_id',
     'is_guest',
@@ -350,6 +379,9 @@ export function updateBooking(id, fields = {}) {
     'postcode',
     'scheduled_date',
     'scheduled_time',
+    'original_scheduled_date',
+    'original_scheduled_time',
+    'reschedule_count',
     'estimated_duration_mins',
     'cleaning_instructions',
     'subtotal_pence',
@@ -375,9 +407,67 @@ export function updateBooking(id, fields = {}) {
 
   if (sets.length === 0) return findBookingById(id);
 
+  sets.push('version = version + 1');
   sets.push("updated_at = datetime('now')");
-  params.push(id);
-  execute(`UPDATE bookings SET ${sets.join(', ')} WHERE id = ?`, params);
+
+  const whereParts = ['id = ?'];
+  const whereParams = [id];
+  let hasGuard = false;
+
+  if (
+    options &&
+    options.expectedVersion !== undefined &&
+    options.expectedVersion !== null
+  ) {
+    const expectedVersion = Number(options.expectedVersion);
+    if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
+      throw new AppError(
+        400,
+        'INVALID_VERSION',
+        'expectedVersion must be a positive integer.'
+      );
+    }
+    whereParts.push('version = ?');
+    whereParams.push(expectedVersion);
+    hasGuard = true;
+  }
+
+  if (
+    options &&
+    options.expectedStatus !== undefined &&
+    options.expectedStatus !== null
+  ) {
+    if (Array.isArray(options.expectedStatus)) {
+      if (options.expectedStatus.length === 0) {
+        throw new AppError(
+          409,
+          'CONCURRENT_MODIFICATION',
+          'Booking was modified concurrently. Please refresh and retry.'
+        );
+      }
+      const placeholders = options.expectedStatus.map(() => '?').join(', ');
+      whereParts.push(`status IN (${placeholders})`);
+      whereParams.push(...options.expectedStatus);
+    } else {
+      whereParts.push('status = ?');
+      whereParams.push(options.expectedStatus);
+    }
+    hasGuard = true;
+  }
+
+  const res = execute(
+    `UPDATE bookings SET ${sets.join(', ')} WHERE ${whereParts.join(' AND ')}`,
+    [...params, ...whereParams]
+  );
+
+  if (hasGuard && res.changes === 0) {
+    throw new AppError(
+      409,
+      'CONCURRENT_MODIFICATION',
+      'Booking was modified concurrently. Please refresh and retry.'
+    );
+  }
+
   return findBookingById(id);
 }
 
@@ -450,12 +540,13 @@ export function claimGuestBookings({ customerId, email, referenceCode = null }) 
 
     const claimedIds = [];
     for (const row of candidates) {
-      execute(
+      const claimRes = execute(
         `UPDATE bookings
-         SET customer_id = ?, is_guest = 0, updated_at = datetime('now')
-         WHERE id = ?`,
+         SET customer_id = ?, is_guest = 0, version = version + 1, updated_at = datetime('now')
+         WHERE id = ? AND customer_id IS NULL`,
         [customerId, row.id]
       );
+      if (claimRes.changes === 0) continue;
       addBookingEvent({
         bookingId: row.id,
         actorUserId: customerId,

@@ -1,6 +1,7 @@
 import * as serviceModel from '../models/serviceModel.js';
 import * as bookingModel from '../models/bookingModel.js';
 import * as jobReportModel from '../models/jobReportModel.js';
+import * as idempotencyModel from '../models/idempotencyModel.js';
 import * as pricingService from '../services/pricingService.js';
 import * as policyService from '../services/policyService.js';
 import * as workflowService from '../services/workflowService.js';
@@ -14,6 +15,14 @@ import {
 } from '../middleware/validate.js';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function extractIdempotencyKey(req) {
+  const primary = req.get('Idempotency-Key');
+  if (primary !== undefined) return primary;
+  const secondary = req.get('X-Idempotency-Key');
+  if (secondary !== undefined) return secondary;
+  return null;
+}
 
 function sanitizeEventForCustomer(event) {
   return {
@@ -120,6 +129,9 @@ export const computeQuote = asyncHandler(async (req, res) => {
 });
 
 export const createPublicBooking = asyncHandler(async (req, res) => {
+  const idempotencyKey = idempotencyModel.normalizeIdempotencyKey(
+    extractIdempotencyKey(req)
+  );
   const body = req.body || {};
 
   const rawPostcode = body.postcode;
@@ -213,13 +225,21 @@ export const createPublicBooking = asyncHandler(async (req, res) => {
 
   const result = await workflowService.createAndPayBooking({
     customerUser,
-    payload: normalizedPayload
+    payload: normalizedPayload,
+    idempotencyKey
   });
 
-  res.status(201).json({
-    booking: bookingModel.toCustomerBookingView(result.booking),
-    payment: result.payment
-  });
+  if (result.replayed) {
+    res.set('X-Idempotency-Replayed', 'true');
+    return res.status(result.statusCode || 201).json(result.responseBody);
+  }
+
+  res.status(201).json(
+    result.responseBody || {
+      booking: bookingModel.toCustomerBookingView(result.booking),
+      payment: result.payment
+    }
+  );
 });
 
 export const guestLookup = asyncHandler(async (req, res) => {
@@ -251,9 +271,14 @@ export const guestLookup = asyncHandler(async (req, res) => {
 });
 
 export const cancelGuestBooking = asyncHandler(async (req, res) => {
+  const idempotencyKey = idempotencyModel.normalizeIdempotencyKey(
+    extractIdempotencyKey(req)
+  );
   const referenceCode = String(req.params.reference || '').trim();
   const email = String(req.body?.email ?? '').trim().toLowerCase();
   const reason = String(req.body?.reason ?? '').trim();
+  const expectedVersion =
+    req.body?.expected_version ?? req.body?.expectedVersion;
 
   if (!referenceCode || !email || !EMAIL_REGEX.test(email)) {
     throw new AppError(
@@ -272,17 +297,26 @@ export const cancelGuestBooking = asyncHandler(async (req, res) => {
     );
   }
 
-  const { booking: updated, refund } = await workflowService.cancelBooking({
+  const result = await workflowService.cancelBooking({
     bookingId: booking.id,
     actorRole: 'guest',
     guestEmail: email,
-    reason
+    reason,
+    idempotencyKey,
+    idempotencyScope: `booking:cancel:${booking.reference_code}`,
+    expectedVersion,
+    formatResponse: ({ booking: updated, refund }) => ({
+      booking: enrichCustomerBooking(updated, { includeEvents: true }),
+      refund
+    })
   });
 
-  res.json({
-    booking: enrichCustomerBooking(updated, { includeEvents: true }),
-    refund
-  });
+  if (result.replayed) {
+    res.set('X-Idempotency-Replayed', 'true');
+    return res.status(result.statusCode || 200).json(result.responseBody);
+  }
+
+  res.json(result.responseBody);
 });
 
 export const rescheduleGuestBooking = asyncHandler(async (req, res) => {
@@ -295,6 +329,8 @@ export const rescheduleGuestBooking = asyncHandler(async (req, res) => {
     req.body?.scheduledTime ?? req.body?.scheduled_time ?? ''
   ).trim();
   const reason = String(req.body?.reason ?? '').trim();
+  const expectedVersion =
+    req.body?.expected_version ?? req.body?.expectedVersion;
 
   if (!referenceCode || !email || !EMAIL_REGEX.test(email)) {
     throw new AppError(
@@ -327,13 +363,14 @@ export const rescheduleGuestBooking = asyncHandler(async (req, res) => {
     );
   }
 
-  const updated = await workflowService.rescheduleBooking({
+  const { booking: updated } = await workflowService.rescheduleBooking({
     bookingId: booking.id,
     actorRole: 'guest',
     guestEmail: email,
     scheduledDate,
     scheduledTime,
-    reason
+    reason,
+    expectedVersion
   });
 
   res.json({

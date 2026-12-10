@@ -662,10 +662,11 @@ export function runSeed({ forceDemo = false } = {}) {
             service_id, cleaner_id, status, cleaner_acknowledged,
             bedrooms, bathrooms, square_footage, addons_json,
             address_line1, address_line2, city, postcode,
-            scheduled_date, scheduled_time, estimated_duration_mins, cleaning_instructions,
+            scheduled_date, scheduled_time, original_scheduled_date, original_scheduled_time,
+            reschedule_count, estimated_duration_mins, cleaning_instructions,
             subtotal_pence, vat_pence, total_price_pence,
             cancellation_reason, cancelled_at, completed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             b.reference_code,
             b.customer_id,
@@ -687,6 +688,9 @@ export function runSeed({ forceDemo = false } = {}) {
             b.postcode,
             b.scheduled_date,
             b.scheduled_time,
+            b.original_scheduled_date ?? b.scheduled_date,
+            b.original_scheduled_time ?? b.scheduled_time,
+            b.reschedule_count ?? (b.status === 'rescheduled' ? 1 : 0),
             quote.estimatedDurationMins,
             b.cleaning_instructions,
             quote.subtotalPence,
@@ -722,6 +726,30 @@ export function runSeed({ forceDemo = false } = {}) {
             b.payment_status === 'refunded' ? b.cancelled_at : null
           ]
         );
+
+        if (refundedAmount > 0) {
+          const seededPayment = queryGet(
+            'SELECT id FROM payments WHERE provider_payment_id = ?',
+            [providerPaymentId]
+          );
+          if (seededPayment) {
+            execute(
+              `INSERT OR IGNORE INTO refunds (
+                payment_id, booking_id, provider_refund_id, amount_pence, currency,
+                reason, actor_user_id, actor_role, idempotency_key, created_at
+              ) VALUES (?, ?, ?, ?, 'GBP', ?, ?, 'customer', NULL, COALESCE(?, datetime('now')))`,
+              [
+                seededPayment.id,
+                existing.id,
+                `sim_re_seed_${b.reference_code.toLowerCase()}`,
+                refundedAmount,
+                b.cancellation_reason || 'Booking cancelled',
+                b.customer_id,
+                b.cancelled_at ?? null
+              ]
+            );
+          }
+        }
 
         execute(
           `INSERT INTO booking_events (
@@ -765,6 +793,56 @@ export function runSeed({ forceDemo = false } = {}) {
               JSON.stringify({
                 reason: b.cancellation_reason || null
               })
+            ]
+          );
+        }
+      }
+
+      if (
+        !existing.original_scheduled_date ||
+        !existing.original_scheduled_time
+      ) {
+        execute(
+          `UPDATE bookings
+           SET original_scheduled_date = COALESCE(original_scheduled_date, scheduled_date),
+               original_scheduled_time = COALESCE(original_scheduled_time, scheduled_time)
+           WHERE id = ?`,
+          [existing.id]
+        );
+        existing = queryGet('SELECT * FROM bookings WHERE id = ?', [existing.id]);
+      }
+
+      if (existing.cleaner_id) {
+        const existingAssignment = queryGet(
+          'SELECT id FROM booking_assignments WHERE booking_id = ? LIMIT 1',
+          [existing.id]
+        );
+        if (!existingAssignment) {
+          const isActive = ['cancelled', 'completed'].includes(existing.status)
+            ? 0
+            : 1;
+          const unassignedReason = isActive
+            ? null
+            : existing.status === 'cancelled'
+              ? 'booking_cancelled'
+              : 'booking_completed';
+          const unassignedAt = isActive
+            ? null
+            : existing.status === 'cancelled'
+              ? existing.cancelled_at ?? existing.updated_at ?? null
+              : existing.completed_at ?? existing.updated_at ?? null;
+          execute(
+            `INSERT INTO booking_assignments (
+              booking_id, cleaner_id, assigned_by_user_id, is_active,
+              override_forced, override_reason, unassigned_reason, assigned_at, unassigned_at
+            ) VALUES (?, ?, ?, ?, 0, NULL, ?, datetime('now'), ?)`,
+            [
+              existing.id,
+              existing.cleaner_id,
+              manager.id,
+              isActive,
+              unassignedReason,
+              unassignedAt
             ]
           );
         }

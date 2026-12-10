@@ -142,7 +142,11 @@ export function withTransaction(fn) {
   }
   txDepth += 1;
 
+  let settled = false;
+
   const commit = () => {
+    if (settled) return;
+    settled = true;
     txDepth -= 1;
     if (isOuter) {
       database.exec('COMMIT');
@@ -152,6 +156,8 @@ export function withTransaction(fn) {
   };
 
   const rollback = () => {
+    if (settled) return;
+    settled = true;
     txDepth -= 1;
     try {
       if (isOuter) {
@@ -168,15 +174,12 @@ export function withTransaction(fn) {
   try {
     const result = fn(database);
     if (result && typeof result.then === 'function') {
-      return result.then(
-        (resolved) => {
-          commit();
-          return resolved;
-        },
-        (err) => {
-          rollback();
-          throw err;
-        }
+      if (typeof result.catch === 'function') {
+        result.catch(() => {});
+      }
+      rollback();
+      throw new Error(
+        'withTransaction() only supports synchronous callbacks on node:sqlite; perform async/network I/O outside transactions.'
       );
     }
     commit();

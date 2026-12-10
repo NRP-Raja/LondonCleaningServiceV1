@@ -1,4 +1,4 @@
-import { queryGet, execute, withTransaction } from '../config/db.js';
+import { queryGet, withTransaction } from '../config/db.js';
 import {
   AppError,
   isValidUkPostcode,
@@ -11,6 +11,9 @@ import * as userModel from '../models/userModel.js';
 import * as availabilityModel from '../models/availabilityModel.js';
 import * as paymentModel from '../models/paymentModel.js';
 import * as jobReportModel from '../models/jobReportModel.js';
+import * as idempotencyModel from '../models/idempotencyModel.js';
+import * as assignmentModel from '../models/assignmentModel.js';
+import * as auditModel from '../models/auditModel.js';
 import * as pricingService from './pricingService.js';
 import * as paymentService from './paymentService.js';
 import * as policyService from './policyService.js';
@@ -24,6 +27,58 @@ const ALLOWED_STATUS_TRANSITIONS = {
   on_the_way: ['in_progress'],
   in_progress: ['completed']
 };
+
+function parseOptionalExpectedVersion(raw) {
+  if (raw === undefined || raw === null || raw === '') {
+    return undefined;
+  }
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < 1) {
+    throw new AppError(
+      400,
+      'INVALID_VERSION',
+      'expected_version must be a positive integer.'
+    );
+  }
+  return num;
+}
+
+function getSqliteNow() {
+  const row = queryGet("SELECT datetime('now') AS now");
+  return row?.now || new Date().toISOString().replace('T', ' ').slice(0, 19);
+}
+
+function buildSafeBookingSnapshot(booking) {
+  if (!booking) return null;
+  return {
+    id: booking.id,
+    reference_code: booking.reference_code,
+    status: booking.status,
+    version: Number(booking.version ?? 1),
+    cleaner_id: booking.cleaner_id ?? null,
+    cleaner_acknowledged: Boolean(booking.cleaner_acknowledged),
+    scheduled_date: booking.scheduled_date,
+    scheduled_time: booking.scheduled_time,
+    original_scheduled_date:
+      booking.original_scheduled_date ?? booking.scheduled_date,
+    original_scheduled_time:
+      booking.original_scheduled_time ?? booking.scheduled_time,
+    reschedule_count: Number(booking.reschedule_count ?? 0),
+    cancellation_reason: booking.cancellation_reason ?? null
+  };
+}
+
+function buildSafePaymentSnapshot(payment) {
+  if (!payment) return null;
+  return {
+    id: payment.id,
+    booking_id: payment.booking_id,
+    status: payment.status,
+    amount_pence: Number(payment.amount_pence ?? 0),
+    refunded_amount_pence: Number(payment.refunded_amount_pence ?? 0),
+    version: Number(payment.version ?? 1)
+  };
+}
 
 function reconcileCleanerAvailabilityAfterLeavingActiveJob(cleanerId, excludeBookingId) {
   if (!cleanerId) return;
@@ -105,7 +160,16 @@ function parseCardExpiry(payload) {
   return { expiryMonth, expiryYear };
 }
 
-export function createAndPayBooking({ customerUser = null, payload = {} }) {
+export function createAndPayBooking({
+  customerUser = null,
+  payload = {},
+  idempotencyKey = null,
+  idempotencyScope = null
+}) {
+  const normalizedKey = idempotencyModel.normalizeIdempotencyKey(idempotencyKey);
+  const scope =
+    idempotencyScope || `booking:create:${customerUser?.id ?? 'guest'}`;
+
   const bedrooms = payload.bedrooms !== undefined ? Number(payload.bedrooms) : 1;
   const bathrooms = payload.bathrooms !== undefined ? Number(payload.bathrooms) : 1;
   const squareFootage =
@@ -235,7 +299,52 @@ export function createAndPayBooking({ customerUser = null, payload = {} }) {
   const { expiryMonth, expiryYear } = parseCardExpiry(payload);
   const cvc = payload.cvc ?? payload.card?.cvc;
 
-  const { bookingId, payment } = withTransaction(() => {
+  const requestHash = normalizedKey
+    ? idempotencyModel.computeRequestHash({
+        customerId: customerUser ? customerUser.id : null,
+        serviceId: quote.service.id,
+        bedrooms: quote.bedrooms,
+        bathrooms: quote.bathrooms,
+        squareFootage: quote.squareFootage,
+        addonIds: quote.addons.map((a) => a.id).sort((a, b) => a - b),
+        addressLine1,
+        addressLine2,
+        city,
+        postcode,
+        scheduledDate,
+        scheduledTime,
+        cleaningInstructions,
+        guestName,
+        guestEmail,
+        guestPhone,
+        cardNumber,
+        expiryMonth: expiryMonth !== undefined ? Number(expiryMonth) : null,
+        expiryYear: expiryYear !== undefined ? Number(expiryYear) : null
+      })
+    : null;
+
+  const txResult = withTransaction(() => {
+    if (normalizedKey) {
+      const existing = idempotencyModel.findValidIdempotencyRecord(
+        scope,
+        normalizedKey
+      );
+      if (existing) {
+        if (existing.request_hash !== requestHash) {
+          throw new AppError(
+            409,
+            'IDEMPOTENCY_KEY_CONFLICT',
+            'This Idempotency-Key was already used with a different booking payload.'
+          );
+        }
+        return {
+          replayed: true,
+          statusCode: existing.status_code,
+          responseBody: existing.response_body
+        };
+      }
+    }
+
     const pendingBooking = bookingModel.createBooking({
       customerId: customerUser ? customerUser.id : null,
       isGuest: isGuest ? 1 : 0,
@@ -281,7 +390,11 @@ export function createAndPayBooking({ customerUser = null, payload = {} }) {
       cardLast4: intent.cardLast4
     });
 
-    bookingModel.updateBooking(pendingBooking.id, { status: 'confirmed' });
+    const confirmedBooking = bookingModel.updateBooking(
+      pendingBooking.id,
+      { status: 'confirmed' },
+      { expectedVersion: pendingBooking.version, expectedStatus: 'pending' }
+    );
 
     const actorRole = customerUser ? customerUser.role : 'guest';
     const actorUserId = customerUser ? customerUser.id : null;
@@ -313,19 +426,49 @@ export function createAndPayBooking({ customerUser = null, payload = {} }) {
       }
     });
 
-    return {
-      bookingId: pendingBooking.id,
+    const responseBody = {
+      booking: bookingModel.toCustomerBookingView(confirmedBooking),
       payment: createdPayment
+    };
+
+    if (normalizedKey) {
+      idempotencyModel.saveIdempotencyRecord({
+        scope,
+        key: normalizedKey,
+        requestHash,
+        statusCode: 201,
+        responseBody
+      });
+    }
+
+    return {
+      replayed: false,
+      statusCode: 201,
+      booking: confirmedBooking,
+      payment: createdPayment,
+      responseBody
     };
   });
 
-  const confirmedBooking = bookingModel.findBookingById(bookingId);
-  notificationService.notifyBookingConfirmed(confirmedBooking, payment);
-  notificationService.notifyManagersNewBooking(confirmedBooking);
+  if (txResult.replayed) {
+    return {
+      booking: txResult.responseBody?.booking ?? null,
+      payment: txResult.responseBody?.payment ?? null,
+      statusCode: txResult.statusCode,
+      responseBody: txResult.responseBody,
+      replayed: true
+    };
+  }
+
+  notificationService.notifyBookingConfirmed(txResult.booking, txResult.payment);
+  notificationService.notifyManagersNewBooking(txResult.booking);
 
   return {
-    booking: confirmedBooking,
-    payment
+    booking: txResult.booking,
+    payment: txResult.payment,
+    statusCode: txResult.statusCode,
+    responseBody: txResult.responseBody,
+    replayed: false
   };
 }
 
@@ -333,66 +476,131 @@ export function assignCleaner({
   bookingId,
   cleanerId,
   actorUser,
-  force = false
+  force = false,
+  overrideReason = null,
+  expectedVersion = undefined
 }) {
-  const booking = bookingModel.findBookingById(Number(bookingId));
-  if (!booking) {
-    throw new AppError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
-  }
-
-  if (['completed', 'cancelled'].includes(booking.status)) {
-    throw new AppError(
-      400,
-      'INVALID_BOOKING_STATE',
-      `Cannot assign a cleaner to a ${booking.status} booking.`
-    );
-  }
-
+  const parsedBookingId = Number(bookingId);
   const parsedCleanerId = Number(cleanerId);
-  const cleanerUser = Number.isInteger(parsedCleanerId)
-    ? userModel.findCleanerWithProfile(parsedCleanerId)
-    : null;
+  const parsedExpectedVersion = parseOptionalExpectedVersion(expectedVersion);
+  const cleanOverrideReason =
+    overrideReason !== undefined &&
+    overrideReason !== null &&
+    String(overrideReason).trim() !== ''
+      ? String(overrideReason).trim()
+      : null;
 
-  if (
-    !cleanerUser ||
-    !cleanerUser.is_active ||
-    cleanerUser.employment_status === 'inactive'
-  ) {
-    throw new AppError(
-      404,
-      'CLEANER_NOT_FOUND',
-      'Active cleaner profile was not found.'
-    );
-  }
+  const txResult = withTransaction(() => {
+    const booking = bookingModel.findBookingById(parsedBookingId);
+    if (!booking) {
+      throw new AppError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
+    }
 
-  if (!force) {
-    const availability = availabilityModel.isCleanerAvailable(
-      cleanerUser.id,
-      booking.scheduled_date,
-      booking.scheduled_time,
-      booking.estimated_duration_mins,
-      booking.id
-    );
-    if (!availability.available) {
+    if (
+      parsedExpectedVersion !== undefined &&
+      Number(booking.version) !== parsedExpectedVersion
+    ) {
       throw new AppError(
         409,
-        'CLEANER_UNAVAILABLE',
-        availability.reason || 'Cleaner is unavailable for this booking slot.'
+        'CONCURRENT_MODIFICATION',
+        'Booking was modified concurrently. Please refresh and retry.'
       );
     }
-  }
 
-  const previousCleanerId = booking.cleaner_id ?? null;
-  const fromStatus = booking.status;
-  const isReassignment =
-    Boolean(previousCleanerId) &&
-    Number(previousCleanerId) !== Number(cleanerUser.id);
+    if (['completed', 'cancelled'].includes(booking.status)) {
+      throw new AppError(
+        400,
+        'INVALID_BOOKING_STATE',
+        `Cannot assign a cleaner to a ${booking.status} booking.`
+      );
+    }
 
-  withTransaction(() => {
-    bookingModel.updateBooking(booking.id, {
-      cleaner_id: cleanerUser.id,
-      status: 'assigned',
-      cleaner_acknowledged: 0
+    const cleanerUser = Number.isInteger(parsedCleanerId)
+      ? userModel.findCleanerWithProfile(parsedCleanerId)
+      : null;
+
+    if (
+      !cleanerUser ||
+      !cleanerUser.is_active ||
+      cleanerUser.employment_status === 'inactive'
+    ) {
+      throw new AppError(
+        404,
+        'CLEANER_NOT_FOUND',
+        'Active cleaner profile was not found.'
+      );
+    }
+
+    const previousCleanerId = booking.cleaner_id ?? null;
+    const fromStatus = booking.status;
+
+    // DI-6: Repeating assignment for the same cleaner on a non-rescheduled booking
+    // is an idempotent no-op so in-flight statuses, on_job state, and history stay intact.
+    if (
+      previousCleanerId &&
+      Number(previousCleanerId) === Number(cleanerUser.id) &&
+      fromStatus !== 'rescheduled'
+    ) {
+      const activeAssignment = assignmentModel.findActiveAssignment(booking.id);
+      if (!activeAssignment) {
+        assignmentModel.recordAssignment({
+          bookingId: booking.id,
+          cleanerId: cleanerUser.id,
+          assignedByUserId: actorUser?.id ?? null,
+          overrideForced: Boolean(force),
+          overrideReason: cleanOverrideReason
+        });
+      }
+
+      return {
+        booking,
+        cleanerUser,
+        previousCleanerId,
+        idempotentNoop: true
+      };
+    }
+
+    if (!force) {
+      const availability = availabilityModel.isCleanerAvailable(
+        cleanerUser.id,
+        booking.scheduled_date,
+        booking.scheduled_time,
+        booking.estimated_duration_mins,
+        booking.id
+      );
+      if (!availability.available) {
+        throw new AppError(
+          409,
+          'CLEANER_UNAVAILABLE',
+          availability.reason || 'Cleaner is unavailable for this booking slot.'
+        );
+      }
+    }
+
+    const isReassignment =
+      Boolean(previousCleanerId) &&
+      Number(previousCleanerId) !== Number(cleanerUser.id);
+    const beforeState = buildSafeBookingSnapshot(booking);
+
+    const updatedBooking = bookingModel.updateBooking(
+      booking.id,
+      {
+        cleaner_id: cleanerUser.id,
+        status: 'assigned',
+        cleaner_acknowledged: 0
+      },
+      {
+        expectedVersion: booking.version,
+        expectedStatus: booking.status
+      }
+    );
+
+    assignmentModel.recordAssignment({
+      bookingId: booking.id,
+      cleanerId: cleanerUser.id,
+      assignedByUserId: actorUser?.id ?? null,
+      overrideForced: Boolean(force),
+      overrideReason: cleanOverrideReason
     });
 
     if (
@@ -416,52 +624,114 @@ export function assignCleaner({
         cleaner_id: cleanerUser.id,
         cleaner_name: cleanerUser.full_name,
         previous_cleaner_id: previousCleanerId,
+        force: Boolean(force),
+        override_reason: cleanOverrideReason
+      }
+    });
+
+    auditModel.recordAuditLog({
+      actorUserId: actorUser?.id ?? null,
+      actorRole: actorUser?.role ?? 'manager',
+      action: force
+        ? 'booking.assign_cleaner_forced'
+        : isReassignment
+          ? 'booking.reassign_cleaner'
+          : 'booking.assign_cleaner',
+      targetType: 'booking',
+      targetId: booking.id,
+      beforeState,
+      afterState: buildSafeBookingSnapshot(updatedBooking),
+      reason: cleanOverrideReason,
+      metadata: {
+        reference_code: booking.reference_code,
+        cleaner_id: cleanerUser.id,
+        cleaner_name: cleanerUser.full_name,
+        previous_cleaner_id: previousCleanerId,
         force: Boolean(force)
       }
     });
+
+    return {
+      booking: updatedBooking,
+      cleanerUser,
+      previousCleanerId,
+      idempotentNoop: false
+    };
   });
 
-  const updated = bookingModel.findBookingById(booking.id);
-  notificationService.notifyCleanerAssigned(
-    updated,
-    cleanerUser,
-    previousCleanerId
-  );
-  notificationService.notifyCustomerCleanerAssigned(updated, cleanerUser);
+  if (!txResult.idempotentNoop) {
+    notificationService.notifyCleanerAssigned(
+      txResult.booking,
+      txResult.cleanerUser,
+      txResult.previousCleanerId
+    );
+    notificationService.notifyCustomerCleanerAssigned(
+      txResult.booking,
+      txResult.cleanerUser
+    );
+  }
 
-  return updated;
+  return {
+    booking: txResult.booking,
+    idempotentNoop: txResult.idempotentNoop
+  };
 }
 
-export function acknowledgeJob({ bookingId, cleanerUser }) {
-  const booking = bookingModel.findBookingById(Number(bookingId));
-  if (!booking) {
-    throw new AppError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
-  }
+export function acknowledgeJob({
+  bookingId,
+  cleanerUser,
+  expectedVersion = undefined
+}) {
+  const parsedBookingId = Number(bookingId);
+  const parsedExpectedVersion = parseOptionalExpectedVersion(expectedVersion);
 
-  if (!cleanerUser || Number(booking.cleaner_id) !== Number(cleanerUser.id)) {
-    throw new AppError(
-      403,
-      'FORBIDDEN',
-      'You are not assigned to this booking.'
+  const updated = withTransaction(() => {
+    const booking = bookingModel.findBookingById(parsedBookingId);
+    if (!booking) {
+      throw new AppError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
+    }
+
+    if (!cleanerUser || Number(booking.cleaner_id) !== Number(cleanerUser.id)) {
+      throw new AppError(
+        403,
+        'FORBIDDEN',
+        'You are not assigned to this booking.'
+      );
+    }
+
+    if (
+      parsedExpectedVersion !== undefined &&
+      Number(booking.version) !== parsedExpectedVersion
+    ) {
+      throw new AppError(
+        409,
+        'CONCURRENT_MODIFICATION',
+        'Booking was modified concurrently. Please refresh and retry.'
+      );
+    }
+
+    if (!['assigned', 'rescheduled'].includes(booking.status)) {
+      throw new AppError(
+        400,
+        'INVALID_STATUS_TRANSITION',
+        `Cannot acknowledge a booking with status "${booking.status}".`
+      );
+    }
+
+    const fromStatus = booking.status;
+    const toStatus = fromStatus === 'rescheduled' ? 'assigned' : fromStatus;
+
+    const savedBooking = bookingModel.updateBooking(
+      booking.id,
+      {
+        cleaner_acknowledged: 1,
+        status: toStatus
+      },
+      {
+        expectedVersion: booking.version,
+        expectedStatus: booking.status
+      }
     );
-  }
-
-  if (!['assigned', 'rescheduled'].includes(booking.status)) {
-    throw new AppError(
-      400,
-      'INVALID_STATUS_TRANSITION',
-      `Cannot acknowledge a booking with status "${booking.status}".`
-    );
-  }
-
-  const fromStatus = booking.status;
-  const toStatus = fromStatus === 'rescheduled' ? 'assigned' : fromStatus;
-
-  withTransaction(() => {
-    bookingModel.updateBooking(booking.id, {
-      cleaner_acknowledged: 1,
-      status: toStatus
-    });
 
     bookingModel.addBookingEvent({
       bookingId: booking.id,
@@ -475,50 +745,74 @@ export function acknowledgeJob({ bookingId, cleanerUser }) {
         cleaner_name: cleanerUser.full_name
       }
     });
+
+    return savedBooking;
   });
 
-  const updated = bookingModel.findBookingById(booking.id);
   notificationService.notifyManagersCleanerAcknowledged(updated, cleanerUser);
 
   return updated;
 }
 
-export function advanceJobStatus({ bookingId, cleanerUser, nextStatus }) {
-  const booking = bookingModel.findBookingById(Number(bookingId));
-  if (!booking) {
-    throw new AppError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
-  }
+export function advanceJobStatus({
+  bookingId,
+  cleanerUser,
+  nextStatus,
+  expectedVersion = undefined
+}) {
+  const parsedBookingId = Number(bookingId);
+  const parsedExpectedVersion = parseOptionalExpectedVersion(expectedVersion);
 
-  if (!cleanerUser || Number(booking.cleaner_id) !== Number(cleanerUser.id)) {
-    throw new AppError(
-      403,
-      'FORBIDDEN',
-      'You are not assigned to this booking.'
-    );
-  }
+  const updated = withTransaction(() => {
+    const booking = bookingModel.findBookingById(parsedBookingId);
+    if (!booking) {
+      throw new AppError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
+    }
 
-  const allowedNext = ALLOWED_STATUS_TRANSITIONS[booking.status] || [];
-  if (!allowedNext.includes(nextStatus)) {
-    throw new AppError(
-      400,
-      'INVALID_STATUS_TRANSITION',
-      `Invalid status transition from "${booking.status}" to "${nextStatus}".`
-    );
-  }
+    if (!cleanerUser || Number(booking.cleaner_id) !== Number(cleanerUser.id)) {
+      throw new AppError(
+        403,
+        'FORBIDDEN',
+        'You are not assigned to this booking.'
+      );
+    }
 
-  const fromStatus = booking.status;
+    if (
+      parsedExpectedVersion !== undefined &&
+      Number(booking.version) !== parsedExpectedVersion
+    ) {
+      throw new AppError(
+        409,
+        'CONCURRENT_MODIFICATION',
+        'Booking was modified concurrently. Please refresh and retry.'
+      );
+    }
 
-  withTransaction(() => {
-    bookingModel.updateBooking(booking.id, {
+    const allowedNext = ALLOWED_STATUS_TRANSITIONS[booking.status] || [];
+    if (!allowedNext.includes(nextStatus)) {
+      throw new AppError(
+        400,
+        'INVALID_STATUS_TRANSITION',
+        `Invalid status transition from "${booking.status}" to "${nextStatus}".`
+      );
+    }
+
+    const fromStatus = booking.status;
+    const updateFields = {
       status: nextStatus,
       cleaner_acknowledged: 1
+    };
+    if (nextStatus === 'completed') {
+      updateFields.completed_at = getSqliteNow();
+    }
+
+    const savedBooking = bookingModel.updateBooking(booking.id, updateFields, {
+      expectedVersion: booking.version,
+      expectedStatus: booking.status
     });
 
     if (nextStatus === 'completed') {
-      execute(
-        "UPDATE bookings SET completed_at = datetime('now'), updated_at = datetime('now') WHERE id = ?",
-        [booking.id]
-      );
+      assignmentModel.deactivateActiveAssignment(booking.id, 'completed');
     }
 
     const profile = userModel.findCleanerProfileByUserId(cleanerUser.id);
@@ -564,9 +858,10 @@ export function advanceJobStatus({ bookingId, cleanerUser, nextStatus }) {
         cleaner_id: cleanerUser.id
       }
     });
+
+    return savedBooking;
   });
 
-  const updated = bookingModel.findBookingById(booking.id);
   if (nextStatus === 'completed') {
     notificationService.notifyJobCompleted(updated, cleanerUser);
   } else {
@@ -582,63 +877,123 @@ export function cancelBooking({
   actorUser = null,
   guestEmail = null,
   reason = '',
-  overrideRefundPercent = undefined
+  overrideRefundPercent = undefined,
+  idempotencyKey = null,
+  idempotencyScope = null,
+  expectedVersion = undefined,
+  formatResponse = null
 }) {
-  const booking = bookingModel.findBookingById(Number(bookingId));
-  if (!booking) {
-    throw new AppError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
-  }
-
-  const verifiedRole = assertBookingAccess({
-    booking,
-    actorRole,
-    actorUser,
-    guestEmail
-  });
-
-  if (['completed', 'cancelled'].includes(booking.status)) {
-    throw new AppError(
-      400,
-      'INVALID_BOOKING_STATE',
-      `Cannot cancel a booking that is already ${booking.status}.`
-    );
-  }
-
-  const payment = paymentModel.findPaymentByBookingId(booking.id);
-  const paidPence = Number(
-    payment?.amount_pence ??
-      booking.payment_amount_pence ??
-      booking.total_price_pence ??
-      0
-  );
-  const alreadyRefunded = Number(payment?.refunded_amount_pence ?? 0);
-  const refundableRemaining = Math.max(0, paidPence - alreadyRefunded);
-
-  let refundPercent = 0;
-  let refundAmountPence = 0;
-
-  if (verifiedRole === 'customer' || verifiedRole === 'guest') {
-    const policy = policyService.evaluateCancellationPolicy(booking);
-    if (!policy.allowed) {
-      throw new AppError(400, 'POLICY_BLOCKED', policy.reason);
+  const parsedBookingId = Number(bookingId);
+  const normalizedKey = idempotencyModel.normalizeIdempotencyKey(idempotencyKey);
+  const parsedExpectedVersion = parseOptionalExpectedVersion(expectedVersion);
+  const cleanReason = String(reason || '').trim();
+  const hasOverrideInput =
+    overrideRefundPercent !== undefined &&
+    overrideRefundPercent !== null &&
+    overrideRefundPercent !== '';
+  let parsedOverridePct;
+  if (hasOverrideInput) {
+    parsedOverridePct = Number(overrideRefundPercent);
+    if (!Number.isFinite(parsedOverridePct)) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        'overrideRefundPercent must be a valid number between 0 and 100.'
+      );
     }
-    refundPercent = policy.refundPercent;
-    refundAmountPence = Math.min(refundableRemaining, policy.refundAmountPence);
-  } else {
-    if (
-      overrideRefundPercent !== undefined &&
-      overrideRefundPercent !== null &&
-      overrideRefundPercent !== ''
-    ) {
-      const parsedPct = Number(overrideRefundPercent);
-      if (!Number.isFinite(parsedPct)) {
-        throw new AppError(
-          400,
-          'VALIDATION_ERROR',
-          'overrideRefundPercent must be a valid number between 0 and 100.'
-        );
+  }
+
+  const scope = idempotencyScope || `booking:cancel:${parsedBookingId}`;
+  const requestHash = normalizedKey
+    ? idempotencyModel.computeRequestHash({
+        bookingId: parsedBookingId,
+        actorRole: actorRole || actorUser?.role || null,
+        actorUserId: actorUser?.id ?? null,
+        guestEmail: guestEmail ? String(guestEmail).trim().toLowerCase() : null,
+        reason: cleanReason,
+        overrideRefundPercent: hasOverrideInput ? parsedOverridePct : null,
+        expectedVersion: parsedExpectedVersion ?? null
+      })
+    : null;
+
+  const txResult = withTransaction(() => {
+    const booking = bookingModel.findBookingById(parsedBookingId);
+    if (!booking) {
+      throw new AppError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
+    }
+
+    const verifiedRole = assertBookingAccess({
+      booking,
+      actorRole,
+      actorUser,
+      guestEmail
+    });
+
+    if (normalizedKey) {
+      const existing = idempotencyModel.findValidIdempotencyRecord(
+        scope,
+        normalizedKey
+      );
+      if (existing) {
+        if (existing.request_hash !== requestHash) {
+          throw new AppError(
+            409,
+            'IDEMPOTENCY_KEY_CONFLICT',
+            'This Idempotency-Key was already used with a different cancellation payload.'
+          );
+        }
+        return {
+          replayed: true,
+          statusCode: existing.status_code,
+          responseBody: existing.response_body,
+          verifiedRole
+        };
       }
-      refundPercent = Math.max(0, Math.min(100, parsedPct));
+    }
+
+    if (
+      parsedExpectedVersion !== undefined &&
+      Number(booking.version) !== parsedExpectedVersion
+    ) {
+      throw new AppError(
+        409,
+        'CONCURRENT_MODIFICATION',
+        'Booking was modified concurrently. Please refresh and retry.'
+      );
+    }
+
+    if (['completed', 'cancelled'].includes(booking.status)) {
+      throw new AppError(
+        400,
+        'INVALID_BOOKING_STATE',
+        `Cannot cancel a booking that is already ${booking.status}.`
+      );
+    }
+
+    const payment = paymentModel.findPaymentByBookingId(booking.id);
+    const paidPence = Number(
+      payment?.amount_pence ??
+        booking.payment_amount_pence ??
+        booking.total_price_pence ??
+        0
+    );
+    const alreadyRefunded = Number(payment?.refunded_amount_pence ?? 0);
+    const refundableRemaining = Math.max(0, paidPence - alreadyRefunded);
+
+    let refundPercent = 0;
+    let refundAmountPence = 0;
+    let usedManagerOverride = false;
+
+    if (verifiedRole === 'customer' || verifiedRole === 'guest') {
+      const policy = policyService.evaluateCancellationPolicy(booking);
+      if (!policy.allowed) {
+        throw new AppError(400, 'POLICY_BLOCKED', policy.reason);
+      }
+      refundPercent = policy.refundPercent;
+      refundAmountPence = Math.min(refundableRemaining, policy.refundAmountPence);
+    } else if (hasOverrideInput) {
+      usedManagerOverride = true;
+      refundPercent = Math.max(0, Math.min(100, parsedOverridePct));
       refundAmountPence = Math.min(
         refundableRemaining,
         Math.round(paidPence * (refundPercent / 100))
@@ -653,12 +1008,10 @@ export function cancelBooking({
         );
       }
     }
-  }
 
-  const cleanReason = String(reason || '').trim();
-  const fromStatus = booking.status;
-
-  const refundResult = withTransaction(() => {
+    const fromStatus = booking.status;
+    const beforeBooking = buildSafeBookingSnapshot(booking);
+    const beforePayment = buildSafePaymentSnapshot(payment);
     let txRefund = null;
 
     if (
@@ -672,29 +1025,54 @@ export function cancelBooking({
         reason: cleanReason || `Booking cancelled by ${verifiedRole}`
       });
 
-      const updatedPayment = paymentModel.updatePayment(payment.id, {
-        status: refundOutput.status,
-        refunded_amount_pence: refundOutput.refundedAmountPence,
-        refund_reason: refundOutput.refundReason,
-        refunded_at: refundOutput.refundedAt
+      const updatedPayment = paymentModel.updatePayment(
+        payment.id,
+        {
+          status: refundOutput.status,
+          refunded_amount_pence: refundOutput.refundedAmountPence,
+          refund_reason: refundOutput.refundReason,
+          refunded_at: refundOutput.refundedAt
+        },
+        {
+          expectedVersion: payment.version,
+          expectedRefundedAmountPence: alreadyRefunded
+        }
+      );
+
+      const refundRecord = paymentModel.createRefundRecord({
+        paymentId: payment.id,
+        bookingId: booking.id,
+        providerRefundId: refundOutput.providerRefundId,
+        amountPence: refundOutput.refundIncrementPence,
+        currency: payment.currency || 'GBP',
+        reason: refundOutput.refundReason,
+        actorUserId: actorUser?.id ?? null,
+        actorRole: verifiedRole,
+        idempotencyKey: normalizedKey
       });
 
       txRefund = {
         ...refundOutput,
+        refundId: refundRecord.id,
         refundPercent,
         payment: updatedPayment
       };
     }
 
-    bookingModel.updateBooking(booking.id, {
-      status: 'cancelled',
-      cancellation_reason:
-        cleanReason || `Cancelled by ${verifiedRole}`
-    });
-    execute(
-      "UPDATE bookings SET cancelled_at = datetime('now'), updated_at = datetime('now') WHERE id = ?",
-      [booking.id]
+    const updatedBooking = bookingModel.updateBooking(
+      booking.id,
+      {
+        status: 'cancelled',
+        cancellation_reason: cleanReason || `Cancelled by ${verifiedRole}`,
+        cancelled_at: getSqliteNow()
+      },
+      {
+        expectedVersion: booking.version,
+        expectedStatus: booking.status
+      }
     );
+
+    assignmentModel.deactivateActiveAssignment(booking.id, 'booking_cancelled');
 
     if (booking.cleaner_id) {
       reconcileCleanerAvailabilityAfterLeavingActiveJob(
@@ -713,23 +1091,87 @@ export function cancelBooking({
       metadata: {
         reason: cleanReason || null,
         refund_percent: refundPercent,
-        refund_amount_pence: txRefund?.refundIncrementPence ?? 0
+        refund_amount_pence: txRefund?.refundIncrementPence ?? 0,
+        provider_refund_id: txRefund?.providerRefundId ?? null,
+        override_refund_percent: usedManagerOverride ? refundPercent : null
       }
     });
 
-    return txRefund;
+    auditModel.recordAuditLog({
+      actorUserId: actorUser?.id ?? null,
+      actorRole: verifiedRole,
+      action: usedManagerOverride
+        ? 'booking.cancel_override_refund'
+        : 'booking.cancel',
+      targetType: 'booking',
+      targetId: booking.id,
+      beforeState: {
+        booking: beforeBooking,
+        payment: beforePayment
+      },
+      afterState: {
+        booking: buildSafeBookingSnapshot(updatedBooking),
+        payment: txRefund?.payment
+          ? buildSafePaymentSnapshot(txRefund.payment)
+          : beforePayment
+      },
+      reason: cleanReason || null,
+      metadata: {
+        reference_code: booking.reference_code,
+        refund_percent: refundPercent,
+        refund_amount_pence: txRefund?.refundIncrementPence ?? 0,
+        provider_refund_id: txRefund?.providerRefundId ?? null,
+        override_refund_percent: usedManagerOverride ? refundPercent : null
+      }
+    });
+
+    const finalBooking = bookingModel.findBookingById(booking.id);
+    const responseBody = formatResponse
+      ? formatResponse({ booking: finalBooking, refund: txRefund })
+      : { booking: finalBooking, refund: txRefund };
+
+    if (normalizedKey) {
+      idempotencyModel.saveIdempotencyRecord({
+        scope,
+        key: normalizedKey,
+        requestHash,
+        statusCode: 200,
+        responseBody
+      });
+    }
+
+    return {
+      replayed: false,
+      statusCode: 200,
+      booking: finalBooking,
+      refund: txRefund,
+      verifiedRole,
+      responseBody
+    };
   });
 
-  const updated = bookingModel.findBookingById(booking.id);
+  if (txResult.replayed) {
+    return {
+      booking: txResult.responseBody?.booking ?? null,
+      refund: txResult.responseBody?.refund ?? null,
+      replayed: true,
+      statusCode: txResult.statusCode,
+      responseBody: txResult.responseBody
+    };
+  }
+
   notificationService.notifyBookingCancelled(
-    updated,
-    refundResult,
-    verifiedRole
+    txResult.booking,
+    txResult.refund,
+    txResult.verifiedRole
   );
 
   return {
-    booking: updated,
-    refund: refundResult
+    booking: txResult.booking,
+    refund: txResult.refund,
+    replayed: false,
+    statusCode: txResult.statusCode,
+    responseBody: txResult.responseBody
   };
 }
 
@@ -740,10 +1182,16 @@ export function rescheduleBooking({
   guestEmail = null,
   scheduledDate,
   scheduledTime,
-  reason = ''
+  reason = '',
+  force = false,
+  unassignOnConflict = false,
+  expectedVersion = undefined
 }) {
+  const parsedBookingId = Number(bookingId);
   const cleanDate = String(scheduledDate || '').trim();
   const cleanTime = String(scheduledTime || '').trim();
+  const cleanReason = String(reason || '').trim();
+  const parsedExpectedVersion = parseOptionalExpectedVersion(expectedVersion);
 
   if (!isValidDateString(cleanDate)) {
     throw new AppError(
@@ -760,56 +1208,127 @@ export function rescheduleBooking({
     );
   }
 
-  const booking = bookingModel.findBookingById(Number(bookingId));
-  if (!booking) {
-    throw new AppError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
-  }
-
-  const verifiedRole = assertBookingAccess({
-    booking,
-    actorRole,
-    actorUser,
-    guestEmail
-  });
-
-  if (['completed', 'cancelled'].includes(booking.status)) {
-    throw new AppError(
-      400,
-      'INVALID_BOOKING_STATE',
-      `Cannot reschedule a booking that is ${booking.status}.`
-    );
-  }
-
-  if (verifiedRole === 'customer' || verifiedRole === 'guest') {
-    const policy = policyService.evaluateReschedulePolicy(
-      booking,
-      cleanDate,
-      cleanTime
-    );
-    if (!policy.allowed) {
-      throw new AppError(400, 'POLICY_BLOCKED', policy.reason);
+  const txResult = withTransaction(() => {
+    const booking = bookingModel.findBookingById(parsedBookingId);
+    if (!booking) {
+      throw new AppError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
     }
-  } else {
-    const newStart = policyService.combineScheduleDateTime(cleanDate, cleanTime);
-    if (Number.isNaN(newStart.getTime()) || newStart <= new Date()) {
+
+    const verifiedRole = assertBookingAccess({
+      booking,
+      actorRole,
+      actorUser,
+      guestEmail
+    });
+
+    if (
+      parsedExpectedVersion !== undefined &&
+      Number(booking.version) !== parsedExpectedVersion
+    ) {
       throw new AppError(
-        400,
-        'PAST_SCHEDULE',
-        'New scheduled date and time must be in the future.'
+        409,
+        'CONCURRENT_MODIFICATION',
+        'Booking was modified concurrently. Please refresh and retry.'
       );
     }
-  }
 
-  const fromStatus = booking.status;
-  const cleanReason = String(reason || '').trim();
+    if (['completed', 'cancelled'].includes(booking.status)) {
+      throw new AppError(
+        400,
+        'INVALID_BOOKING_STATE',
+        `Cannot reschedule a booking that is ${booking.status}.`
+      );
+    }
 
-  withTransaction(() => {
-    bookingModel.updateBooking(booking.id, {
+    if (verifiedRole === 'customer' || verifiedRole === 'guest') {
+      const policy = policyService.evaluateReschedulePolicy(
+        booking,
+        cleanDate,
+        cleanTime
+      );
+      if (!policy.allowed) {
+        throw new AppError(400, 'POLICY_BLOCKED', policy.reason);
+      }
+    } else {
+      const newStart = policyService.combineScheduleDateTime(
+        cleanDate,
+        cleanTime
+      );
+      if (Number.isNaN(newStart.getTime()) || newStart <= new Date()) {
+        throw new AppError(
+          400,
+          'PAST_SCHEDULE',
+          'New scheduled date and time must be in the future.'
+        );
+      }
+    }
+
+    let unassignedCleanerId = null;
+    let conflictReason = null;
+    let forceOverrideUsed = false;
+
+    // DI-3: Always re-verify assigned cleaner availability inside transaction
+    if (booking.cleaner_id) {
+      const availability = availabilityModel.isCleanerAvailable(
+        booking.cleaner_id,
+        cleanDate,
+        cleanTime,
+        booking.estimated_duration_mins,
+        booking.id
+      );
+
+      if (!availability.available) {
+        conflictReason =
+          availability.reason ||
+          'Assigned cleaner is unavailable at the rescheduled slot.';
+
+        const shouldUnassign =
+          verifiedRole === 'customer' ||
+          verifiedRole === 'guest' ||
+          (verifiedRole === 'manager' && Boolean(unassignOnConflict));
+
+        if (shouldUnassign) {
+          unassignedCleanerId = booking.cleaner_id;
+        } else if (verifiedRole === 'manager' && Boolean(force)) {
+          forceOverrideUsed = true;
+        } else {
+          throw new AppError(409, 'CLEANER_UNAVAILABLE', conflictReason);
+        }
+      }
+    }
+
+    const fromStatus = booking.status;
+    const beforeState = buildSafeBookingSnapshot(booking);
+    const nextRescheduleCount = Number(booking.reschedule_count || 0) + 1;
+    const originalScheduledDate =
+      booking.original_scheduled_date || booking.scheduled_date;
+    const originalScheduledTime =
+      booking.original_scheduled_time || booking.scheduled_time;
+
+    const updateFields = {
       scheduled_date: cleanDate,
       scheduled_time: cleanTime,
+      original_scheduled_date: originalScheduledDate,
+      original_scheduled_time: originalScheduledTime,
+      reschedule_count: nextRescheduleCount,
       status: 'rescheduled',
       cleaner_acknowledged: 0
+    };
+    if (unassignedCleanerId !== null) {
+      updateFields.cleaner_id = null;
+    }
+
+    const updatedBooking = bookingModel.updateBooking(booking.id, updateFields, {
+      expectedVersion: booking.version,
+      expectedStatus: booking.status
     });
+
+    if (unassignedCleanerId !== null) {
+      assignmentModel.deactivateActiveAssignment(
+        booking.id,
+        'reschedule_conflict'
+      );
+    }
 
     if (
       booking.cleaner_id &&
@@ -833,15 +1352,108 @@ export function rescheduleBooking({
         previous_time: booking.scheduled_time,
         scheduled_date: cleanDate,
         scheduled_time: cleanTime,
-        reason: cleanReason || null
+        reschedule_count: nextRescheduleCount,
+        reason: cleanReason || null,
+        unassigned_cleaner_id: unassignedCleanerId,
+        conflict_reason: conflictReason,
+        force: forceOverrideUsed
       }
     });
+
+    if (unassignedCleanerId !== null) {
+      auditModel.recordAuditLog({
+        actorUserId: actorUser?.id ?? null,
+        actorRole: verifiedRole,
+        action: 'booking.reschedule_unassigned_conflict',
+        targetType: 'booking',
+        targetId: booking.id,
+        beforeState,
+        afterState: buildSafeBookingSnapshot(updatedBooking),
+        reason: cleanReason || conflictReason,
+        metadata: {
+          reference_code: booking.reference_code,
+          unassigned_cleaner_id: unassignedCleanerId,
+          conflict_reason: conflictReason,
+          previous_date: booking.scheduled_date,
+          previous_time: booking.scheduled_time,
+          scheduled_date: cleanDate,
+          scheduled_time: cleanTime
+        }
+      });
+    } else if (forceOverrideUsed) {
+      auditModel.recordAuditLog({
+        actorUserId: actorUser?.id ?? null,
+        actorRole: verifiedRole,
+        action: 'booking.reschedule_forced',
+        targetType: 'booking',
+        targetId: booking.id,
+        beforeState,
+        afterState: buildSafeBookingSnapshot(updatedBooking),
+        reason: cleanReason || conflictReason,
+        metadata: {
+          reference_code: booking.reference_code,
+          cleaner_id: booking.cleaner_id,
+          conflict_reason: conflictReason,
+          force: true,
+          previous_date: booking.scheduled_date,
+          previous_time: booking.scheduled_time,
+          scheduled_date: cleanDate,
+          scheduled_time: cleanTime
+        }
+      });
+    } else if (verifiedRole === 'manager') {
+      auditModel.recordAuditLog({
+        actorUserId: actorUser?.id ?? null,
+        actorRole: verifiedRole,
+        action: 'booking.reschedule',
+        targetType: 'booking',
+        targetId: booking.id,
+        beforeState,
+        afterState: buildSafeBookingSnapshot(updatedBooking),
+        reason: cleanReason || null,
+        metadata: {
+          reference_code: booking.reference_code,
+          previous_date: booking.scheduled_date,
+          previous_time: booking.scheduled_time,
+          scheduled_date: cleanDate,
+          scheduled_time: cleanTime
+        }
+      });
+    }
+
+    return {
+      booking: updatedBooking,
+      verifiedRole,
+      unassignedCleanerId,
+      conflictReason
+    };
   });
 
-  const updated = bookingModel.findBookingById(booking.id);
-  notificationService.notifyBookingRescheduled(updated, verifiedRole);
+  notificationService.notifyBookingRescheduled(
+    txResult.booking,
+    txResult.verifiedRole
+  );
 
-  return updated;
+  if (txResult.unassignedCleanerId) {
+    const prevCleaner = userModel.findById(txResult.unassignedCleanerId);
+    if (prevCleaner) {
+      notificationService.sendNotification({
+        recipientUserId: prevCleaner.id,
+        recipientEmail: prevCleaner.email,
+        bookingId: txResult.booking.id,
+        type: 'job_reassigned_away',
+        title: `Job Unassigned After Reschedule (${txResult.booking.reference_code})`,
+        message: `Booking ${txResult.booking.reference_code} was rescheduled to ${txResult.booking.scheduled_date} at ${txResult.booking.scheduled_time} and unassigned due to a schedule conflict.`,
+        channel: 'both'
+      });
+    }
+  }
+
+  return {
+    booking: txResult.booking,
+    unassignedCleanerId: txResult.unassignedCleanerId,
+    conflictReason: txResult.conflictReason
+  };
 }
 
 export function submitJobReport({
@@ -853,19 +1465,7 @@ export function submitJobReport({
   notes = '',
   photoUrl = null
 }) {
-  const booking = bookingModel.findBookingById(Number(bookingId));
-  if (!booking) {
-    throw new AppError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
-  }
-
-  if (!cleanerUser || Number(booking.cleaner_id) !== Number(cleanerUser.id)) {
-    throw new AppError(
-      403,
-      'FORBIDDEN',
-      'You can only submit reports for your assigned bookings.'
-    );
-  }
-
+  const parsedBookingId = Number(bookingId);
   const normalizedType = String(reportType || 'completion').trim().toLowerCase();
   if (!['completion', 'issue'].includes(normalizedType)) {
     throw new AppError(
@@ -895,9 +1495,25 @@ export function submitJobReport({
 
   const cleanNotes = String(notes || '').trim();
 
-  const report = withTransaction(() => {
+  const { booking, report } = withTransaction(() => {
+    const currentBooking = bookingModel.findBookingById(parsedBookingId);
+    if (!currentBooking) {
+      throw new AppError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
+    }
+
+    if (
+      !cleanerUser ||
+      Number(currentBooking.cleaner_id) !== Number(cleanerUser.id)
+    ) {
+      throw new AppError(
+        403,
+        'FORBIDDEN',
+        'You can only submit reports for your assigned bookings.'
+      );
+    }
+
     const created = jobReportModel.createJobReport({
-      bookingId: booking.id,
+      bookingId: currentBooking.id,
       cleanerId: cleanerUser.id,
       reportType: normalizedType,
       severity: normalizedSeverity,
@@ -908,13 +1524,13 @@ export function submitJobReport({
     });
 
     bookingModel.addBookingEvent({
-      bookingId: booking.id,
+      bookingId: currentBooking.id,
       actorUserId: cleanerUser.id,
       actorRole: 'cleaner',
       eventType:
         normalizedType === 'issue' ? 'issue_reported' : 'completion_reported',
-      fromStatus: booking.status,
-      toStatus: booking.status,
+      fromStatus: currentBooking.status,
+      toStatus: currentBooking.status,
       metadata: {
         report_id: created.id,
         report_type: normalizedType,
@@ -924,7 +1540,7 @@ export function submitJobReport({
       }
     });
 
-    return created;
+    return { booking: currentBooking, report: created };
   });
 
   notificationService.notifyManagersJobReport(booking, cleanerUser, report);

@@ -1,4 +1,5 @@
 import { queryAll, queryGet, execute } from '../config/db.js';
+import { AppError } from '../middleware/validate.js';
 
 export function createPayment({
   bookingId,
@@ -52,7 +53,7 @@ export function findPaymentByProviderId(providerPaymentId) {
   ]);
 }
 
-export function updatePayment(id, fields = {}) {
+export function updatePayment(id, fields = {}, options = {}) {
   const allowed = [
     'status',
     'refunded_amount_pence',
@@ -70,9 +71,131 @@ export function updatePayment(id, fields = {}) {
   }
   if (sets.length === 0) return findPaymentById(id);
 
-  params.push(id);
-  execute(`UPDATE payments SET ${sets.join(', ')} WHERE id = ?`, params);
+  sets.push('version = version + 1');
+  sets.push("updated_at = datetime('now')");
+
+  const whereParts = ['id = ?'];
+  const whereParams = [id];
+  let hasGuard = false;
+
+  if (
+    options &&
+    options.expectedVersion !== undefined &&
+    options.expectedVersion !== null
+  ) {
+    const expectedVersion = Number(options.expectedVersion);
+    if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
+      throw new AppError(
+        400,
+        'INVALID_VERSION',
+        'expectedVersion must be a positive integer.'
+      );
+    }
+    whereParts.push('version = ?');
+    whereParams.push(expectedVersion);
+    hasGuard = true;
+  }
+
+  if (
+    options &&
+    options.expectedRefundedAmountPence !== undefined &&
+    options.expectedRefundedAmountPence !== null
+  ) {
+    const expectedRefunded = Number(options.expectedRefundedAmountPence);
+    if (!Number.isFinite(expectedRefunded) || expectedRefunded < 0) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        'expectedRefundedAmountPence must be a non-negative number.'
+      );
+    }
+    whereParts.push('refunded_amount_pence = ?');
+    whereParams.push(Math.round(expectedRefunded));
+    hasGuard = true;
+  }
+
+  const res = execute(
+    `UPDATE payments SET ${sets.join(', ')} WHERE ${whereParts.join(' AND ')}`,
+    [...params, ...whereParams]
+  );
+
+  if (hasGuard && res.changes === 0) {
+    throw new AppError(
+      409,
+      'CONCURRENT_MODIFICATION',
+      'Payment was modified concurrently. Please refresh and retry.'
+    );
+  }
+
   return findPaymentById(id);
+}
+
+export function createRefundRecord({
+  paymentId,
+  bookingId,
+  providerRefundId,
+  amountPence,
+  currency = 'GBP',
+  reason = '',
+  actorUserId = null,
+  actorRole = null,
+  idempotencyKey = null
+}) {
+  const cleanIdempotencyKey =
+    idempotencyKey !== undefined &&
+    idempotencyKey !== null &&
+    String(idempotencyKey).trim() !== ''
+      ? String(idempotencyKey).trim()
+      : null;
+
+  const res = execute(
+    `INSERT INTO refunds (
+      payment_id, booking_id, provider_refund_id, amount_pence, currency,
+      reason, actor_user_id, actor_role, idempotency_key
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      paymentId,
+      bookingId,
+      providerRefundId,
+      Math.round(Number(amountPence)),
+      currency,
+      String(reason ?? ''),
+      actorUserId ?? null,
+      actorRole ?? null,
+      cleanIdempotencyKey
+    ]
+  );
+  return queryGet('SELECT * FROM refunds WHERE id = ?', [res.lastInsertRowid]);
+}
+
+export function findRefundByIdempotencyKey(paymentId, idempotencyKey) {
+  if (!idempotencyKey) return null;
+  return queryGet(
+    'SELECT * FROM refunds WHERE payment_id = ? AND idempotency_key = ?',
+    [paymentId, String(idempotencyKey).trim()]
+  );
+}
+
+export function listRefundsForPayment(paymentId) {
+  return queryAll(
+    `SELECT r.*, u.full_name AS actor_name
+     FROM refunds r
+     LEFT JOIN users u ON u.id = r.actor_user_id
+     WHERE r.payment_id = ?
+     ORDER BY r.created_at ASC, r.id ASC`,
+    [paymentId]
+  );
+}
+
+export function listRefundsForBooking(bookingId) {
+  return queryAll(
+    `SELECT r.*, u.full_name AS actor_name
+     FROM refunds r
+     LEFT JOIN users u ON u.id = r.actor_user_id
+     WHERE r.booking_id = ?
+     ORDER BY r.created_at ASC, r.id ASC`,
+    [bookingId]
+  );
 }
 
 export function listPayments({ status, bookingId } = {}) {

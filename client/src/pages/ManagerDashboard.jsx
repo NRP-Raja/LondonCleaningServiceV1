@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BellRing,
@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import {
   api,
+  createIdempotencyKey,
   formatDate,
   formatDateTime,
   formatGBP,
@@ -155,6 +156,9 @@ export default function ManagerDashboard() {
   const [cancelReason, setCancelReason] = useState('');
   const [cancelOverridePercent, setCancelOverridePercent] = useState('');
   const [mutatingBooking, setMutatingBooking] = useState(false);
+  const mutatingBookingRef = useRef(false);
+  const cancelIdempotencyKeyRef = useRef(null);
+  const cancelAttemptSignatureRef = useRef('');
 
   // Cleaners tab state
   const [cleaners, setCleaners] = useState([]);
@@ -202,6 +206,8 @@ export default function ManagerDashboard() {
   const [editCustomerTarget, setEditCustomerTarget] = useState(null);
   const [editCustomerForm, setEditCustomerForm] = useState(null);
   const [savingCustomer, setSavingCustomer] = useState(false);
+  const [togglingCustomerId, setTogglingCustomerId] = useState(null);
+  const togglingCustomerIdRef = useRef(null);
 
   // Services, Addons & Settings tab state
   const [servicesDrafts, setServicesDrafts] = useState([]);
@@ -225,6 +231,8 @@ export default function ManagerDashboard() {
     status: ''
   });
   const [loadingReports, setLoadingReports] = useState(false);
+  const [updatingReportId, setUpdatingReportId] = useState(null);
+  const updatingReportIdRef = useRef(null);
   const [lightboxReport, setLightboxReport] = useState(null);
 
   // Financials tab state
@@ -245,6 +253,9 @@ export default function ManagerDashboard() {
   const [refundAmountGbp, setRefundAmountGbp] = useState('');
   const [refundReason, setRefundReason] = useState('');
   const [submittingRefund, setSubmittingRefund] = useState(false);
+  const submittingRefundRef = useRef(false);
+  const refundIdempotencyKeyRef = useRef(null);
+  const refundAttemptSignatureRef = useRef('');
   const [runningReminders, setRunningReminders] = useState(false);
   const [downloadingKey, setDownloadingKey] = useState('');
 
@@ -401,18 +412,30 @@ export default function ManagerDashboard() {
     fetchFinancials
   ]);
 
+  const closeBookingModal = useCallback(() => {
+    setBookingModalOpen(false);
+    cancelIdempotencyKeyRef.current = null;
+    cancelAttemptSignatureRef.current = '';
+  }, []);
+
+  const closeRefundModal = useCallback(() => {
+    setRefundTarget(null);
+    refundIdempotencyKeyRef.current = null;
+    refundAttemptSignatureRef.current = '';
+  }, []);
+
   // Close topmost modal on Escape
   useEffect(() => {
     const onKeyDown = (e) => {
       if (e.key !== 'Escape') return;
       if (lightboxReport) setLightboxReport(null);
-      else if (refundTarget) setRefundTarget(null);
+      else if (refundTarget) closeRefundModal();
       else if (scheduleCleanerTarget) setScheduleCleanerTarget(null);
       else if (editCleanerTarget) setEditCleanerTarget(null);
       else if (addCleanerOpen) setAddCleanerOpen(false);
       else if (editCustomerTarget) setEditCustomerTarget(null);
       else if (addCustomerOpen) setAddCustomerOpen(false);
-      else if (bookingModalOpen) setBookingModalOpen(false);
+      else if (bookingModalOpen) closeBookingModal();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -424,10 +447,14 @@ export default function ManagerDashboard() {
     addCleanerOpen,
     editCustomerTarget,
     addCustomerOpen,
-    bookingModalOpen
+    bookingModalOpen,
+    closeRefundModal,
+    closeBookingModal
   ]);
 
   const openBookingControl = async (bookingId) => {
+    cancelIdempotencyKeyRef.current = null;
+    cancelAttemptSignatureRef.current = '';
     setBookingModalOpen(true);
     setLoadingBookingDetail(true);
     setModalActionTab('assign');
@@ -451,7 +478,7 @@ export default function ManagerDashboard() {
       setRescheduleTime(b.scheduled_time || '10:00');
     } catch (err) {
       showToast('error', err.message || 'Unable to load booking detail.');
-      setBookingModalOpen(false);
+      closeBookingModal();
     } finally {
       setLoadingBookingDetail(false);
     }
@@ -466,13 +493,25 @@ export default function ManagerDashboard() {
 
   const handleAssignCleaner = async (e) => {
     e.preventDefault();
+    if (mutatingBookingRef.current) return;
     if (!bookingDetail?.booking?.id || !selectedCleanerId) return;
+    mutatingBookingRef.current = true;
     setMutatingBooking(true);
     try {
-      await api.patch(`/api/manager/bookings/${bookingDetail.booking.id}/assign`, {
+      const payload = {
         cleaner_id: Number(selectedCleanerId),
         force: forceAssign
-      });
+      };
+      if (
+        bookingDetail.booking.version !== undefined &&
+        bookingDetail.booking.version !== null
+      ) {
+        payload.expected_version = bookingDetail.booking.version;
+      }
+      await api.patch(
+        `/api/manager/bookings/${bookingDetail.booking.id}/assign`,
+        payload
+      );
       showToast(
         'success',
         `Cleaner assigned to booking ${bookingDetail.booking.reference_code}.`
@@ -482,22 +521,32 @@ export default function ManagerDashboard() {
     } catch (err) {
       showToast('error', err.message || 'Unable to assign cleaner.');
     } finally {
+      mutatingBookingRef.current = false;
       setMutatingBooking(false);
     }
   };
 
   const handleRescheduleBooking = async (e) => {
     e.preventDefault();
+    if (mutatingBookingRef.current) return;
     if (!bookingDetail?.booking?.id) return;
+    mutatingBookingRef.current = true;
     setMutatingBooking(true);
     try {
+      const payload = {
+        scheduled_date: rescheduleDate,
+        scheduled_time: rescheduleTime,
+        reason: rescheduleReason
+      };
+      if (
+        bookingDetail.booking.version !== undefined &&
+        bookingDetail.booking.version !== null
+      ) {
+        payload.expected_version = bookingDetail.booking.version;
+      }
       await api.post(
         `/api/manager/bookings/${bookingDetail.booking.id}/reschedule`,
-        {
-          scheduled_date: rescheduleDate,
-          scheduled_time: rescheduleTime,
-          reason: rescheduleReason
-        }
+        payload
       );
       showToast(
         'success',
@@ -508,23 +557,51 @@ export default function ManagerDashboard() {
     } catch (err) {
       showToast('error', err.message || 'Unable to reschedule booking.');
     } finally {
+      mutatingBookingRef.current = false;
       setMutatingBooking(false);
     }
   };
 
   const handleCancelBooking = async (e) => {
     e.preventDefault();
+    if (mutatingBookingRef.current) return;
     if (!bookingDetail?.booking?.id) return;
+    mutatingBookingRef.current = true;
     setMutatingBooking(true);
     try {
       const payload = { reason: cancelReason };
       if (cancelOverridePercent !== '') {
         payload.override_refund_percent = Number(cancelOverridePercent);
       }
+      if (
+        bookingDetail.booking.version !== undefined &&
+        bookingDetail.booking.version !== null
+      ) {
+        payload.expected_version = bookingDetail.booking.version;
+      }
+
+      const cancelSignature = JSON.stringify({
+        bookingId: bookingDetail.booking.id,
+        reason: payload.reason,
+        override_refund_percent: payload.override_refund_percent ?? null,
+        expected_version: payload.expected_version ?? null
+      });
+      if (
+        !cancelIdempotencyKeyRef.current ||
+        cancelAttemptSignatureRef.current !== cancelSignature
+      ) {
+        cancelIdempotencyKeyRef.current = createIdempotencyKey();
+        cancelAttemptSignatureRef.current = cancelSignature;
+      }
+      const idempotencyKey = cancelIdempotencyKeyRef.current;
+
       const res = await api.post(
         `/api/manager/bookings/${bookingDetail.booking.id}/cancel`,
-        payload
+        payload,
+        { headers: { 'Idempotency-Key': idempotencyKey } }
       );
+      cancelIdempotencyKeyRef.current = null;
+      cancelAttemptSignatureRef.current = '';
       const refundText = res.refund?.refundIncrementPence
         ? ` Refund of ${formatGBP(res.refund.refundIncrementPence)} processed.`
         : '';
@@ -535,8 +612,16 @@ export default function ManagerDashboard() {
       await openBookingControl(bookingDetail.booking.id);
       await refreshOperationalViews();
     } catch (err) {
+      if (
+        err?.code === 'IDEMPOTENCY_KEY_CONFLICT' ||
+        err?.code === 'CONCURRENT_MODIFICATION'
+      ) {
+        cancelIdempotencyKeyRef.current = null;
+        cancelAttemptSignatureRef.current = '';
+      }
       showToast('error', err.message || 'Unable to cancel booking.');
     } finally {
+      mutatingBookingRef.current = false;
       setMutatingBooking(false);
     }
   };
@@ -865,6 +950,9 @@ export default function ManagerDashboard() {
   };
 
   const handleToggleCustomerActive = async (cust) => {
+    if (togglingCustomerIdRef.current !== null) return;
+    togglingCustomerIdRef.current = cust.id;
+    setTogglingCustomerId(cust.id);
     try {
       await api.patch(`/api/manager/customers/${cust.id}`, {
         is_active: !cust.is_active
@@ -876,6 +964,9 @@ export default function ManagerDashboard() {
       await fetchCustomers();
     } catch (err) {
       showToast('error', err.message || 'Unable to update customer status.');
+    } finally {
+      togglingCustomerIdRef.current = null;
+      setTogglingCustomerId(null);
     }
   };
 
@@ -939,6 +1030,9 @@ export default function ManagerDashboard() {
 
   // Reports handlers
   const handleUpdateReportStatus = async (reportId, nextStatus) => {
+    if (updatingReportIdRef.current !== null) return;
+    updatingReportIdRef.current = reportId;
+    setUpdatingReportId(reportId);
     try {
       await api.patch(`/api/manager/reports/${reportId}`, {
         status: nextStatus
@@ -947,6 +1041,9 @@ export default function ManagerDashboard() {
       await Promise.all([fetchReports(), fetchOverview()]);
     } catch (err) {
       showToast('error', err.message || 'Unable to update report status.');
+    } finally {
+      updatingReportIdRef.current = null;
+      setUpdatingReportId(null);
     }
   };
 
@@ -955,6 +1052,8 @@ export default function ManagerDashboard() {
     const remaining =
       Number(payment.amount_pence || 0) -
       Number(payment.refunded_amount_pence || 0);
+    refundIdempotencyKeyRef.current = null;
+    refundAttemptSignatureRef.current = '';
     setRefundTarget(payment);
     setRefundAmountGbp(penceToInputGbp(remaining));
     setRefundReason('Manager courtesy refund');
@@ -962,26 +1061,48 @@ export default function ManagerDashboard() {
 
   const handleSubmitRefund = async (e) => {
     e.preventDefault();
+    if (submittingRefundRef.current) return;
     if (!refundTarget) return;
+    submittingRefundRef.current = true;
     setSubmittingRefund(true);
     try {
       const amountPence = inputGbpToPence(refundAmountGbp);
+      const refundSignature = JSON.stringify({
+        paymentId: refundTarget.id,
+        amount_pence: amountPence,
+        reason: refundReason
+      });
+      if (
+        !refundIdempotencyKeyRef.current ||
+        refundAttemptSignatureRef.current !== refundSignature
+      ) {
+        refundIdempotencyKeyRef.current = createIdempotencyKey();
+        refundAttemptSignatureRef.current = refundSignature;
+      }
+      const idempotencyKey = refundIdempotencyKeyRef.current;
+
       const res = await api.post(
         `/api/manager/payments/${refundTarget.id}/refund`,
         {
           amount_pence: amountPence,
           reason: refundReason
-        }
+        },
+        { headers: { 'Idempotency-Key': idempotencyKey } }
       );
       showToast(
         'success',
         `Issued ${formatGBP(res.refund.refundIncrementPence)} refund on ${refundTarget.reference_code}.`
       );
-      setRefundTarget(null);
+      closeRefundModal();
       await Promise.all([fetchFinancials(), fetchOverview(), fetchBookings()]);
     } catch (err) {
+      if (err?.code === 'IDEMPOTENCY_KEY_CONFLICT') {
+        refundIdempotencyKeyRef.current = null;
+        refundAttemptSignatureRef.current = '';
+      }
       showToast('error', err.message || 'Failed to issue refund.');
     } finally {
+      submittingRefundRef.current = false;
       setSubmittingRefund(false);
     }
   };
@@ -2002,9 +2123,14 @@ export default function ManagerDashboard() {
                                   ? 'btn-danger-outline'
                                   : 'btn-secondary'
                               }`}
+                              disabled={togglingCustomerId !== null}
                               onClick={() => handleToggleCustomerActive(cust)}
                             >
-                              {cust.is_active ? 'Deactivate' : 'Activate'}
+                              {togglingCustomerId === cust.id
+                                ? 'Updating...'
+                                : cust.is_active
+                                  ? 'Deactivate'
+                                  : 'Activate'}
                             </button>
                           </div>
                         </td>
@@ -2556,11 +2682,14 @@ export default function ManagerDashboard() {
                                 id={`btn-report-review-${rep.id}`}
                                 type="button"
                                 className="btn btn-secondary btn-sm"
+                                disabled={updatingReportId !== null}
                                 onClick={() =>
                                   handleUpdateReportStatus(rep.id, 'reviewed')
                                 }
                               >
-                                Mark Reviewed
+                                {updatingReportId === rep.id
+                                  ? 'Updating...'
+                                  : 'Mark Reviewed'}
                               </button>
                             )}
                             {rep.status !== 'resolved' && (
@@ -2568,11 +2697,14 @@ export default function ManagerDashboard() {
                                 id={`btn-report-resolve-${rep.id}`}
                                 type="button"
                                 className="btn btn-primary btn-sm"
+                                disabled={updatingReportId !== null}
                                 onClick={() =>
                                   handleUpdateReportStatus(rep.id, 'resolved')
                                 }
                               >
-                                Mark Resolved
+                                {updatingReportId === rep.id
+                                  ? 'Updating...'
+                                  : 'Mark Resolved'}
                               </button>
                             )}
                           </div>
@@ -2838,7 +2970,7 @@ export default function ManagerDashboard() {
           aria-modal="true"
           aria-labelledby="booking-control-title"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setBookingModalOpen(false);
+            if (e.target === e.currentTarget) closeBookingModal();
           }}
         >
           <div className="modal-panel mgr-modal-lg">
@@ -2862,7 +2994,7 @@ export default function ManagerDashboard() {
                 type="button"
                 className="btn btn-ghost btn-sm"
                 aria-label="Close booking control modal"
-                onClick={() => setBookingModalOpen(false)}
+                onClick={closeBookingModal}
               >
                 <X size={18} />
               </button>
@@ -4206,7 +4338,7 @@ export default function ManagerDashboard() {
           aria-modal="true"
           aria-labelledby="refund-modal-title"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setRefundTarget(null);
+            if (e.target === e.currentTarget) closeRefundModal();
           }}
         >
           <div className="modal-panel">
@@ -4217,7 +4349,7 @@ export default function ManagerDashboard() {
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
-                onClick={() => setRefundTarget(null)}
+                onClick={closeRefundModal}
               >
                 <X size={18} />
               </button>
@@ -4290,7 +4422,7 @@ export default function ManagerDashboard() {
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  onClick={() => setRefundTarget(null)}
+                  onClick={closeRefundModal}
                 >
                   Cancel
                 </button>

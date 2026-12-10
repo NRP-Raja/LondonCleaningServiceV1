@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { withTransaction } from '../config/db.js';
 import * as bookingModel from '../models/bookingModel.js';
 import * as availabilityModel from '../models/availabilityModel.js';
 import * as jobReportModel from '../models/jobReportModel.js';
@@ -184,11 +185,13 @@ export const getJobById = asyncHandler(async (req, res) => {
 
 export const acknowledgeJob = asyncHandler(async (req, res) => {
   const bookingId = parsePositiveId(req.params.id, 'booking ID');
-  getOwnedBookingOrThrow(bookingId, req.user.id);
+  const expectedVersion =
+    req.body?.expected_version ?? req.body?.expectedVersion;
 
   const updated = await workflowService.acknowledgeJob({
     bookingId,
-    cleanerUser: req.user
+    cleanerUser: req.user,
+    expectedVersion
   });
 
   res.json({ job: toEnrichedCleanerJob(updated, req.user.id) });
@@ -199,6 +202,8 @@ export const updateJobStatus = asyncHandler(async (req, res) => {
   const nextStatus = String(
     req.body?.status ?? req.body?.nextStatus ?? ''
   ).trim();
+  const expectedVersion =
+    req.body?.expected_version ?? req.body?.expectedVersion;
 
   if (!VALID_NEXT_STATUSES.includes(nextStatus)) {
     throw new AppError(
@@ -208,12 +213,11 @@ export const updateJobStatus = asyncHandler(async (req, res) => {
     );
   }
 
-  getOwnedBookingOrThrow(bookingId, req.user.id);
-
   const updated = await workflowService.advanceJobStatus({
     bookingId,
     cleanerUser: req.user,
-    nextStatus
+    nextStatus,
+    expectedVersion
   });
 
   res.json({ job: toEnrichedCleanerJob(updated, req.user.id) });
@@ -338,6 +342,7 @@ export const updateAvailability = asyncHandler(async (req, res) => {
     );
   }
 
+  let normalizedWeekly = null;
   if (weeklyInput !== undefined) {
     if (!Array.isArray(weeklyInput)) {
       throw new AppError(
@@ -347,7 +352,7 @@ export const updateAvailability = asyncHandler(async (req, res) => {
       );
     }
 
-    const normalizedWeekly = weeklyInput.map((slot, index) => {
+    normalizedWeekly = weeklyInput.map((slot, index) => {
       const dayOfWeek = Number(slot?.day_of_week ?? slot?.dayOfWeek);
       if (!Number.isInteger(dayOfWeek) || dayOfWeek < 0 || dayOfWeek > 6) {
         throw new AppError(
@@ -380,10 +385,9 @@ export const updateAvailability = asyncHandler(async (req, res) => {
         notes: slot?.notes ? String(slot.notes).trim() : null
       };
     });
-
-    availabilityModel.replaceWeeklyAvailability(req.user.id, normalizedWeekly);
   }
 
+  let normalizedOverride = null;
   if (overrideInput !== undefined) {
     const specificDate = String(
       overrideInput.specific_date ?? overrideInput.specificDate ?? ''
@@ -412,29 +416,93 @@ export const updateAvailability = asyncHandler(async (req, res) => {
     ).trim();
     validateSlotWindow(startTime, endTime, 'date override');
 
-    availabilityModel.addAvailabilitySlot({
-      cleanerId: req.user.id,
-      dayOfWeek: null,
-      specificDate,
-      startTime,
-      endTime,
-      isAvailable: isAvailable ? 1 : 0,
+    normalizedOverride = {
+      specific_date: specificDate,
+      start_time: startTime,
+      end_time: endTime,
+      is_available: isAvailable ? 1 : 0,
       notes: overrideInput.notes ? String(overrideInput.notes).trim() : null
-    });
+    };
   }
 
+  let deleteSlotId = null;
   if (deleteSlotRaw !== undefined && deleteSlotRaw !== null && deleteSlotRaw !== '') {
-    const slotId = parsePositiveId(deleteSlotRaw, 'availability slot ID');
-    const result = availabilityModel.deleteAvailabilitySlot(slotId, req.user.id);
-    if (result.changes === 0) {
+    deleteSlotId = parsePositiveId(deleteSlotRaw, 'availability slot ID');
+  }
+
+  const slots = withTransaction(() => {
+    if (deleteSlotId !== null) {
+      const existingSlots = availabilityModel.listAvailabilityForCleaner(
+        req.user.id
+      );
+      const exists = existingSlots.some(
+        (slot) => Number(slot.id) === deleteSlotId
+      );
+      if (!exists) {
+        throw new AppError(
+          404,
+          'AVAILABILITY_SLOT_NOT_FOUND',
+          'Availability slot not found.'
+        );
+      }
+    }
+
+    const conflicts =
+      availabilityModel.findConflictingBookingsForAvailabilityChange({
+        cleanerId: req.user.id,
+        weeklySlots: normalizedWeekly,
+        blockedOverride: normalizedOverride,
+        deleteSlotId
+      });
+
+    if (conflicts.length > 0) {
+      const refs = conflicts.map((c) => c.reference_code).join(', ');
       throw new AppError(
-        404,
-        'AVAILABILITY_SLOT_NOT_FOUND',
-        'Availability slot not found.'
+        409,
+        'AVAILABILITY_CONFLICT',
+        `Cannot update availability because it conflicts with active assigned booking(s): ${refs}.`,
+        {
+          conflicting_bookings: conflicts,
+          booking_references: conflicts.map((c) => c.reference_code)
+        }
       );
     }
-  }
 
-  const slots = availabilityModel.listAvailabilityForCleaner(req.user.id);
+    if (normalizedWeekly !== null) {
+      availabilityModel.replaceWeeklyAvailability(
+        req.user.id,
+        normalizedWeekly
+      );
+    }
+
+    if (normalizedOverride !== null) {
+      availabilityModel.addAvailabilitySlot({
+        cleanerId: req.user.id,
+        dayOfWeek: null,
+        specificDate: normalizedOverride.specific_date,
+        startTime: normalizedOverride.start_time,
+        endTime: normalizedOverride.end_time,
+        isAvailable: normalizedOverride.is_available,
+        notes: normalizedOverride.notes
+      });
+    }
+
+    if (deleteSlotId !== null) {
+      const result = availabilityModel.deleteAvailabilitySlot(
+        deleteSlotId,
+        req.user.id
+      );
+      if (result.changes === 0) {
+        throw new AppError(
+          404,
+          'AVAILABILITY_SLOT_NOT_FOUND',
+          'Availability slot not found.'
+        );
+      }
+    }
+
+    return availabilityModel.listAvailabilityForCleaner(req.user.id);
+  });
+
   res.json({ slots });
 });

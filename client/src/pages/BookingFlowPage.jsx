@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
@@ -16,7 +16,7 @@ import {
   Sparkles,
   UserCheck
 } from 'lucide-react';
-import { api, formatDate, formatGBP } from '../api/client.js';
+import { api, createIdempotencyKey, formatDate, formatGBP } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
 
 const UK_POSTCODE_REGEX = /^[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2}$/i;
@@ -115,6 +115,9 @@ export default function BookingFlowPage() {
 
   const [stepError, setStepError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const checkoutIdempotencyKeyRef = useRef(null);
+  const checkoutAttemptSignatureRef = useRef('');
   const [receipt, setReceipt] = useState(null);
   const [copiedRef, setCopiedRef] = useState(false);
 
@@ -313,6 +316,7 @@ export default function BookingFlowPage() {
 
   async function handleCheckoutSubmit(e) {
     e.preventDefault();
+    if (submittingRef.current) return;
     setStepError('');
 
     // Validate earlier steps just in case
@@ -334,10 +338,44 @@ export default function BookingFlowPage() {
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const normalizedPostcode = normalizeUkPostcode(postcode);
       const isLoggedCustomer = Boolean(user && user.role === 'customer');
+      const cardLast4 = digits.slice(-4);
+
+      const attemptSignature = JSON.stringify({
+        serviceId: activeService.id,
+        serviceSlug: activeService.slug,
+        bedrooms: Number(bedrooms),
+        bathrooms: Number(bathrooms),
+        squareFootage: Number(squareFootage || 0),
+        addonSlugs: [...selectedAddonSlugs].sort(),
+        addressLine1: addressLine1.trim(),
+        addressLine2: addressLine2.trim(),
+        city: city.trim() || 'London',
+        postcode: normalizedPostcode,
+        scheduledDate,
+        scheduledTime,
+        cleaningInstructions: cleaningInstructions.trim(),
+        customerId: isLoggedCustomer ? user.id : null,
+        guestName: isLoggedCustomer ? '' : guestName.trim(),
+        guestEmail: isLoggedCustomer ? '' : guestEmail.trim().toLowerCase(),
+        guestPhone: isLoggedCustomer ? '' : guestPhone.trim(),
+        cardLast4,
+        expiryMonth: Number(expiryMonth),
+        expiryYear: Number(expiryYear)
+      });
+
+      if (
+        !checkoutIdempotencyKeyRef.current ||
+        checkoutAttemptSignatureRef.current !== attemptSignature
+      ) {
+        checkoutIdempotencyKeyRef.current = createIdempotencyKey();
+        checkoutAttemptSignatureRef.current = attemptSignature;
+      }
+      const idempotencyKey = checkoutIdempotencyKeyRef.current;
 
       const payload = {
         serviceId: activeService.id,
@@ -366,13 +404,26 @@ export default function BookingFlowPage() {
         cvc: cvc.trim()
       };
 
-      const data = await api.post('/api/public/bookings', payload);
+      const data = await api.post('/api/public/bookings', payload, {
+        headers: { 'Idempotency-Key': idempotencyKey }
+      });
+      checkoutIdempotencyKeyRef.current = null;
+      checkoutAttemptSignatureRef.current = '';
       setReceipt(data);
     } catch (err) {
+      if (
+        err?.status === 402 ||
+        err?.code === 'CARD_DECLINED' ||
+        err?.code === 'IDEMPOTENCY_KEY_CONFLICT'
+      ) {
+        checkoutIdempotencyKeyRef.current = null;
+        checkoutAttemptSignatureRef.current = '';
+      }
       setStepError(
         err.message || 'Payment could not be completed. Please review your card details.'
       );
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }
@@ -549,6 +600,8 @@ export default function BookingFlowPage() {
                   type="button"
                   className="btn btn-ghost"
                   onClick={() => {
+                    checkoutIdempotencyKeyRef.current = null;
+                    checkoutAttemptSignatureRef.current = '';
                     setReceipt(null);
                     setStep(1);
                     setCardNumber('');
