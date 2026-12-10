@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Environment files and secrets (never commit real secrets)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local & runtime SQLite databases (including WAL/SHM journals)
+server/data/*
+!server/data/.gitkeep
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Uploaded customer/cleaner photos
+server/uploads/*
+!server/uploads/.gitkeep
+
+# Build & test artifacts
+client/dist/
+coverage/
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db

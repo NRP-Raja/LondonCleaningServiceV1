@@ -1,0 +1,669 @@
+.mgr-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 1.35rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.mgr-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.mgr-toast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.mgr-toast-floating {
+  position: fixed;
+  top: 1rem;
+  right: 1rem;
+  z-index: 1050;
+  max-width: min(460px, calc(100vw - 2rem));
+  box-shadow: var(--shadow-lg);
+}
+
+.mgr-kpi-card {
+  position: relative;
+  justify-content: space-between;
+}
+
+.mgr-kpi-card-alert {
+  border-color: rgba(176, 138, 72, 0.55);
+  background: linear-gradient(180deg, #fffdf9 0%, #ffffff 100%);
+}
+
+.mgr-kpi-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.mgr-kpi-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-subtle);
+  color: var(--brand-forest);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.mgr-kpi-card-alert .mgr-kpi-icon {
+  background-color: var(--brand-brass-soft);
+  color: #806128;
+}
+
+.mgr-kpi-action {
+  align-self: flex-start;
+  margin-top: 0.25rem;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--brand-forest);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.mgr-kpi-action:hover {
+  text-decoration: underline;
+}
+
+/* Live Cleaners Working Now Strip */
+.mgr-live-panel {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-linen);
+  border-radius: var(--radius-md);
+  padding: 1.15rem 1.25rem;
+  box-shadow: var(--shadow-xs);
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  min-width: 0;
+}
+
+.mgr-live-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.mgr-live-title {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-family: var(--font-display);
+  font-size: 1.05rem;
+  font-weight: 600;
+  color: var(--text-charcoal);
+}
+
+.mgr-live-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(265px, 1fr));
+  gap: 0.85rem;
+}
+
+.mgr-live-card {
+  border: 1px solid var(--border-linen);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-elevated);
+  padding: 0.9rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  min-width: 0;
+}
+
+.mgr-live-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.mgr-cleaner-name {
+  font-weight: 600;
+  font-size: 0.94rem;
+  color: var(--text-charcoal);
+}
+
+.mgr-cleaner-code {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.mgr-live-job-btn {
+  width: 100%;
+  text-align: left;
+  border: 1px solid var(--border-linen);
+  border-radius: var(--radius-xs);
+  background-color: var(--bg-surface);
+  padding: 0.55rem 0.7rem;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  transition: border-color var(--transition-fast), background-color var(--transition-fast);
+}
+
+.mgr-live-job-btn:hover {
+  border-color: var(--brand-forest);
+  background-color: #fbfaf6;
+}
+
+.mgr-live-idle {
+  font-size: 0.82rem;
+  color: var(--text-sage);
+  padding: 0.35rem 0;
+}
+
+/* Chips */
+.mgr-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.mgr-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.16rem 0.5rem;
+  border-radius: var(--radius-xs);
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-linen);
+  font-size: 0.73rem;
+  font-weight: 600;
+  color: var(--text-charcoal);
+  white-space: nowrap;
+}
+
+.mgr-chip-forest {
+  background-color: var(--brand-forest-soft);
+  border-color: rgba(22, 59, 47, 0.2);
+  color: var(--brand-forest);
+}
+
+.mgr-chip-brass {
+  background-color: var(--brand-brass-soft);
+  border-color: rgba(176, 138, 72, 0.3);
+  color: #7c5b21;
+}
+
+/* View Switcher & Date Navigation */
+.mgr-view-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.85rem;
+  padding: 1rem 1.25rem;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-linen);
+  border-radius: var(--radius-md);
+}
+
+.mgr-segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-linen);
+  border-radius: var(--radius-sm);
+}
+
+.mgr-segmented-btn {
+  border: none;
+  background: transparent;
+  padding: 0.45rem 0.85rem;
+  border-radius: var(--radius-xs);
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-sage);
+  cursor: pointer;
+  transition: all var(--transition-fast);
+}
+
+.mgr-segmented-btn:hover {
+  color: var(--brand-forest);
+}
+
+.mgr-segmented-btn.active {
+  background-color: var(--bg-surface);
+  color: var(--brand-forest);
+  box-shadow: var(--shadow-xs);
+}
+
+.mgr-date-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.mgr-date-input {
+  width: auto;
+  min-width: 148px;
+  padding: 0.45rem 0.65rem;
+  font-size: 0.86rem;
+}
+
+.mgr-range-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  font-size: 0.84rem;
+  color: var(--text-sage);
+}
+
+/* Weekly & Monthly Grouped Calendar Summary */
+.mgr-calendar-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-linen);
+  border-radius: var(--radius-md);
+  padding: 1rem 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  min-width: 0;
+}
+
+.mgr-week-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 0.55rem;
+}
+
+.mgr-day-cell {
+  border: 1px solid var(--border-linen);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-elevated);
+  padding: 0.65rem 0.65rem;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  min-width: 0;
+  transition: border-color var(--transition-fast), background-color var(--transition-fast);
+}
+
+.mgr-day-cell:hover {
+  border-color: var(--brand-forest);
+  background-color: #fbfaf6;
+}
+
+.mgr-day-cell.active {
+  border-color: var(--brand-forest);
+  background-color: var(--brand-forest-soft);
+}
+
+.mgr-day-cell.is-today {
+  border-color: var(--brand-brass);
+}
+
+.mgr-day-cell.is-muted {
+  opacity: 0.55;
+  background-color: var(--bg-canvas);
+}
+
+.mgr-day-cell-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem;
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--text-sage);
+  text-transform: uppercase;
+}
+
+.mgr-day-cell-num {
+  font-family: var(--font-display);
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--text-charcoal);
+}
+
+.mgr-day-cell-meta {
+  font-size: 0.76rem;
+  color: var(--text-charcoal);
+  font-weight: 600;
+}
+
+.mgr-day-cell-rev {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.mgr-month-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 0.45rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  padding-inline: 0.1rem;
+}
+
+.mgr-month-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 0.45rem;
+}
+
+.mgr-month-mobile-list {
+  display: none;
+}
+
+.mgr-unassigned-tag {
+  display: inline-block;
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: var(--status-danger);
+}
+
+/* Filter Controls */
+.mgr-filter-bar {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.4fr) repeat(2, minmax(150px, 1fr)) auto;
+  gap: 0.75rem;
+  align-items: end;
+  padding: 1rem 1.25rem;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-linen);
+  border-radius: var(--radius-md);
+}
+
+.mgr-checkbox-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.6rem 0.9rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface);
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mgr-checkbox-pill.active {
+  border-color: var(--brand-brass);
+  background-color: var(--brand-brass-soft);
+  color: #6b4e1b;
+}
+
+/* Booking Control Modal */
+.mgr-modal-lg {
+  max-width: 820px;
+}
+
+.mgr-modal-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.15rem;
+}
+
+.mgr-detail-block {
+  border: 1px solid var(--border-linen);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-elevated);
+  padding: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  min-width: 0;
+}
+
+.mgr-detail-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.35rem 0.75rem;
+  font-size: 0.86rem;
+}
+
+.mgr-detail-row > :last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+
+.mgr-detail-label {
+  color: var(--text-sage);
+  flex-shrink: 0;
+}
+
+.mgr-candidate-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.mgr-candidate-item {
+  border: 1px solid var(--border-linen);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface);
+  padding: 0.7rem 0.85rem;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+}
+
+.mgr-candidate-item:hover {
+  border-color: var(--brand-forest);
+}
+
+.mgr-candidate-item.selected {
+  border-color: var(--brand-forest);
+  background-color: var(--brand-forest-soft);
+}
+
+.mgr-action-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-bottom: 0.85rem;
+}
+
+/* Schedule Editor */
+.mgr-schedule-row {
+  display: grid;
+  grid-template-columns: 120px 1fr 1fr auto;
+  gap: 0.65rem;
+  align-items: center;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border-linen);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-elevated);
+}
+
+/* Services & Policy Editor */
+.mgr-service-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.15rem;
+}
+
+.mgr-addon-row {
+  display: grid;
+  grid-template-columns: minmax(160px, 1.4fr) 110px 110px auto auto;
+  gap: 0.75rem;
+  align-items: end;
+  padding: 0.85rem 1rem;
+  border-bottom: 1px solid var(--border-linen);
+}
+
+.mgr-addon-row:last-child {
+  border-bottom: none;
+}
+
+/* Reports & Photo Thumbnails */
+.mgr-report-thumb-btn {
+  border: 1px solid var(--border-linen);
+  border-radius: var(--radius-xs);
+  padding: 0;
+  overflow: hidden;
+  background: var(--bg-subtle);
+  cursor: pointer;
+  width: 72px;
+  height: 54px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mgr-report-thumb-btn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.mgr-lightbox-img {
+  width: 100%;
+  max-height: 62vh;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+  background-color: #151816;
+}
+
+/* Financials & Export Bar */
+.mgr-export-bar {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-linen);
+  border-radius: var(--radius-md);
+  padding: 1.15rem 1.25rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.mgr-export-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.mgr-ref-cell {
+  font-weight: 600;
+  color: var(--brand-forest);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.mgr-subline {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  margin-top: 0.15rem;
+}
+
+@media (max-width: 1024px) {
+  .mgr-filter-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .mgr-service-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .mgr-modal-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 768px) {
+  .mgr-week-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .mgr-month-weekdays,
+  .mgr-month-grid {
+    display: none;
+  }
+
+  .mgr-month-mobile-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .mgr-filter-bar {
+    grid-template-columns: 1fr;
+  }
+
+  .mgr-addon-row {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .mgr-schedule-row {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+@media (max-width: 480px) {
+  .mgr-view-toolbar,
+  .mgr-export-bar,
+  .mgr-live-panel,
+  .mgr-calendar-card,
+  .mgr-filter-bar {
+    padding: 0.9rem;
+  }
+
+  .mgr-segmented {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .mgr-segmented-btn {
+    padding: 0.45rem 0.3rem;
+    font-size: 0.78rem;
+    text-align: center;
+  }
+
+  .mgr-week-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .mgr-export-buttons {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr;
+  }
+
+  .mgr-export-buttons .btn {
+    width: 100%;
+  }
+}

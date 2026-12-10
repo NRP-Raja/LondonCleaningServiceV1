@@ -1,0 +1,342 @@
+import * as serviceModel from '../models/serviceModel.js';
+import * as bookingModel from '../models/bookingModel.js';
+import * as jobReportModel from '../models/jobReportModel.js';
+import * as pricingService from '../services/pricingService.js';
+import * as policyService from '../services/policyService.js';
+import * as workflowService from '../services/workflowService.js';
+import {
+  AppError,
+  asyncHandler,
+  isValidDateString,
+  isValidTimeString,
+  isValidUkPostcode,
+  normalizeUkPostcode
+} from '../middleware/validate.js';
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function sanitizeEventForCustomer(event) {
+  return {
+    id: event.id,
+    booking_id: event.booking_id,
+    actor_role: event.actor_role,
+    actor_name: event.actor_name ?? null,
+    event_type: event.event_type,
+    from_status: event.from_status,
+    to_status: event.to_status,
+    metadata: event.metadata ?? {},
+    created_at: event.created_at
+  };
+}
+
+function sanitizeCompletionReport(report) {
+  return {
+    id: report.id,
+    booking_id: report.booking_id,
+    report_type: report.report_type,
+    title: report.title,
+    notes: report.notes ?? '',
+    photo_url: report.photo_url ?? null,
+    status: report.status,
+    cleaner_name: report.cleaner_name ?? null,
+    created_at: report.created_at
+  };
+}
+
+const CUSTOMER_HIDDEN_EVENT_TYPES = new Set([
+  'issue_reported',
+  'job_report_updated'
+]);
+
+export function enrichCustomerBooking(row, { includeEvents = false } = {}) {
+  if (!row) return null;
+  const view = bookingModel.toCustomerBookingView(row);
+  const completionReports = jobReportModel
+    .listReportsByBooking(row.id)
+    .filter((r) => r.report_type === 'completion')
+    .map(sanitizeCompletionReport);
+
+  const enriched = {
+    ...view,
+    reports: completionReports,
+    completion_reports: completionReports,
+    policy_preview: policyService.evaluateCancellationPolicy(row),
+    reschedule_preview: policyService.evaluateReschedulePolicy(row)
+  };
+
+  if (includeEvents) {
+    enriched.events = bookingModel
+      .listBookingEvents(row.id)
+      .filter((ev) => !CUSTOMER_HIDDEN_EVENT_TYPES.has(ev.event_type))
+      .map(sanitizeEventForCustomer);
+  }
+
+  return enriched;
+}
+
+export const getCatalog = asyncHandler(async (_req, res) => {
+  const services = serviceModel.listServices({ activeOnly: true });
+  const addons = serviceModel.listAddons({ activeOnly: true });
+  const policy = policyService.getPolicyRules();
+
+  res.json({ services, addons, policy });
+});
+
+export const computeQuote = asyncHandler(async (req, res) => {
+  const body = req.body || {};
+  const hasService =
+    (body.serviceId !== undefined && body.serviceId !== null && body.serviceId !== '') ||
+    (body.service_id !== undefined && body.service_id !== null && body.service_id !== '') ||
+    Boolean(body.serviceSlug || body.service_slug);
+
+  if (!hasService) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      'Please select a cleaning service to calculate a quote.'
+    );
+  }
+
+  const numericChecks = [
+    ['bedrooms', body.bedrooms],
+    ['bathrooms', body.bathrooms],
+    ['squareFootage', body.squareFootage ?? body.square_footage]
+  ];
+  for (const [field, val] of numericChecks) {
+    if (val !== undefined && val !== null && val !== '') {
+      const parsed = Number(val);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new AppError(
+          400,
+          'VALIDATION_ERROR',
+          `Field "${field}" must be a non-negative number.`
+        );
+      }
+    }
+  }
+
+  const quote = pricingService.calculateQuote(body);
+  res.json({ quote });
+});
+
+export const createPublicBooking = asyncHandler(async (req, res) => {
+  const body = req.body || {};
+
+  const rawPostcode = body.postcode;
+  if (!isValidUkPostcode(rawPostcode)) {
+    throw new AppError(
+      400,
+      'INVALID_POSTCODE',
+      'Please provide a valid UK postcode (e.g., SW1A 1AA).'
+    );
+  }
+  const postcode = normalizeUkPostcode(rawPostcode);
+
+  const addressLine1 = String(
+    body.addressLine1 ?? body.address_line1 ?? ''
+  ).trim();
+  if (!addressLine1) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      'Street address (addressLine1) is required.'
+    );
+  }
+
+  const scheduledDate = String(
+    body.scheduledDate ?? body.scheduled_date ?? ''
+  ).trim();
+  if (!isValidDateString(scheduledDate)) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      'Please provide a valid scheduled date (YYYY-MM-DD).'
+    );
+  }
+
+  const scheduledTime = String(
+    body.scheduledTime ?? body.scheduled_time ?? ''
+  ).trim();
+  if (!isValidTimeString(scheduledTime)) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      'Please provide a valid appointment time (HH:MM).'
+    );
+  }
+
+  const customerUser = req.user?.role === 'customer' ? req.user : null;
+
+  const guestName = String(body.guestName ?? body.guest_name ?? '').trim();
+  const guestEmail = String(body.guestEmail ?? body.guest_email ?? '').trim();
+  const guestPhone = String(body.guestPhone ?? body.guest_phone ?? '').trim();
+
+  if (!customerUser) {
+    if (!guestName) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        'Full name is required for guest bookings.'
+      );
+    }
+    if (!guestEmail || !EMAIL_REGEX.test(guestEmail)) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        'A valid email address is required for guest bookings.'
+      );
+    }
+    if (!guestPhone) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        'A contact telephone number is required for guest bookings.'
+      );
+    }
+  }
+
+  const normalizedPayload = {
+    ...body,
+    addressLine1,
+    addressLine2: String(body.addressLine2 ?? body.address_line2 ?? '').trim(),
+    city: String(body.city ?? 'London').trim() || 'London',
+    postcode,
+    scheduledDate,
+    scheduledTime,
+    cleaningInstructions: String(
+      body.cleaningInstructions ?? body.cleaning_instructions ?? ''
+    ).trim(),
+    guestName: guestName || undefined,
+    guestEmail: guestEmail ? guestEmail.toLowerCase() : undefined,
+    guestPhone: guestPhone || undefined
+  };
+
+  const result = await workflowService.createAndPayBooking({
+    customerUser,
+    payload: normalizedPayload
+  });
+
+  res.status(201).json({
+    booking: bookingModel.toCustomerBookingView(result.booking),
+    payment: result.payment
+  });
+});
+
+export const guestLookup = asyncHandler(async (req, res) => {
+  const referenceCode = String(
+    req.body?.referenceCode ?? req.body?.reference_code ?? ''
+  ).trim();
+  const email = String(req.body?.email ?? '').trim().toLowerCase();
+
+  if (!referenceCode || !email || !EMAIL_REGEX.test(email)) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      'Both a booking reference code and a valid email address are required.'
+    );
+  }
+
+  const booking = bookingModel.findGuestBooking(referenceCode, email);
+  if (!booking) {
+    throw new AppError(
+      404,
+      'BOOKING_NOT_FOUND',
+      'No booking was found matching that reference code and email address.'
+    );
+  }
+
+  res.json({
+    booking: enrichCustomerBooking(booking, { includeEvents: true })
+  });
+});
+
+export const cancelGuestBooking = asyncHandler(async (req, res) => {
+  const referenceCode = String(req.params.reference || '').trim();
+  const email = String(req.body?.email ?? '').trim().toLowerCase();
+  const reason = String(req.body?.reason ?? '').trim();
+
+  if (!referenceCode || !email || !EMAIL_REGEX.test(email)) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      'A valid email address is required to verify and cancel a guest booking.'
+    );
+  }
+
+  const booking = bookingModel.findGuestBooking(referenceCode, email);
+  if (!booking) {
+    throw new AppError(
+      404,
+      'BOOKING_NOT_FOUND',
+      'No booking was found matching that reference code and email address.'
+    );
+  }
+
+  const { booking: updated, refund } = await workflowService.cancelBooking({
+    bookingId: booking.id,
+    actorRole: 'guest',
+    guestEmail: email,
+    reason
+  });
+
+  res.json({
+    booking: enrichCustomerBooking(updated, { includeEvents: true }),
+    refund
+  });
+});
+
+export const rescheduleGuestBooking = asyncHandler(async (req, res) => {
+  const referenceCode = String(req.params.reference || '').trim();
+  const email = String(req.body?.email ?? '').trim().toLowerCase();
+  const scheduledDate = String(
+    req.body?.scheduledDate ?? req.body?.scheduled_date ?? ''
+  ).trim();
+  const scheduledTime = String(
+    req.body?.scheduledTime ?? req.body?.scheduled_time ?? ''
+  ).trim();
+  const reason = String(req.body?.reason ?? '').trim();
+
+  if (!referenceCode || !email || !EMAIL_REGEX.test(email)) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      'A valid email address is required to verify and reschedule a guest booking.'
+    );
+  }
+  if (!isValidDateString(scheduledDate)) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      'Please provide a valid new date (YYYY-MM-DD).'
+    );
+  }
+  if (!isValidTimeString(scheduledTime)) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      'Please provide a valid new appointment time (HH:MM).'
+    );
+  }
+
+  const booking = bookingModel.findGuestBooking(referenceCode, email);
+  if (!booking) {
+    throw new AppError(
+      404,
+      'BOOKING_NOT_FOUND',
+      'No booking was found matching that reference code and email address.'
+    );
+  }
+
+  const updated = await workflowService.rescheduleBooking({
+    bookingId: booking.id,
+    actorRole: 'guest',
+    guestEmail: email,
+    scheduledDate,
+    scheduledTime,
+    reason
+  });
+
+  res.json({
+    booking: enrichCustomerBooking(updated, { includeEvents: true })
+  });
+});

@@ -1,0 +1,20 @@
+{
+  "name": "thames-mayfair-cleaning",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Thames & Mayfair Cleaning — London Cleaning Company Management System",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "install:all": "npm --prefix server ci && npm --prefix client ci",
+    "build:client": "npm --prefix client run build",
+    "build": "npm run install:all && npm run build:client",
+    "start": "npm --prefix server run start",
+    "migrate": "npm --prefix server run migrate",
+    "seed": "npm --prefix server run seed",
+    "test": "npm --prefix server test"
+  }
+}
