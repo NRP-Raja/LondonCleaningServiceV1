@@ -1,6 +1,7 @@
 import { pathToFileURL } from 'node:url';
 import bcrypt from 'bcryptjs';
 import { closeDb, queryGet, execute, withTransaction } from '../config/db.js';
+import { isDeployedEnv } from '../config/env.js';
 import { runMigrations } from './migrate.js';
 import { calculateQuote } from '../services/pricingService.js';
 
@@ -222,7 +223,7 @@ export function bootstrapInitialManager({
     throw new Error('INITIAL_MANAGER_EMAIL must be a valid email address.');
   }
 
-  const minLen = process.env.NODE_ENV === 'production' ? 12 : 6;
+  const minLen = isDeployedEnv(process.env.NODE_ENV || 'development') ? 12 : 6;
   if (cleanPassword.length < minLen) {
     throw new Error(
       `INITIAL_MANAGER_PASSWORD must be at least ${minLen} characters long.`
@@ -259,16 +260,17 @@ export function runSeed({ forceDemo = false } = {}) {
   seedBaseline();
   bootstrapInitialManager();
 
-  const isProd = process.env.NODE_ENV === 'production';
-  const allowDemoInProd = process.env.ALLOW_DEMO_SEED === 'true';
-  if (isProd && !forceDemo && !allowDemoInProd) {
+  const isDeployed = isDeployedEnv(process.env.NODE_ENV || 'development');
+  const allowDemoSeed = process.env.ALLOW_DEMO_SEED === 'true';
+  if (isDeployed && !forceDemo && !allowDemoSeed) {
     return getTableCounts();
   }
 
-  const demoPassword = process.env.SEED_DEMO_PASSWORD || (isProd ? '' : 'LondonClean2026!');
-  if (isProd && String(demoPassword).length < 12) {
+  const demoPassword =
+    process.env.SEED_DEMO_PASSWORD || (isDeployed ? '' : 'LondonClean2026!');
+  if (isDeployed && String(demoPassword).length < 12) {
     throw new Error(
-      'SEED_DEMO_PASSWORD (minimum 12 characters) is required when seeding demo data in production.'
+      'SEED_DEMO_PASSWORD (minimum 12 characters) is required when seeding demo data in deployed environments.'
     );
   }
 

@@ -15,6 +15,7 @@ const WEAK_SECRETS = new Set([
   'change_me_in_production',
   'replace-with-strong-random-secret',
   'replace-with-strong-secret',
+  'replace_with_64_hex_chars_from_openssl_rand_hex_32',
   'secret',
   'changeme',
   'dev-secret',
@@ -22,19 +23,33 @@ const WEAK_SECRETS = new Set([
   'jwt_secret'
 ]);
 
+const PLACEHOLDER_SECRET_PATTERNS = [
+  /^(replace[-_]?with|change[-_]?me|your[-_]?secret|example|placeholder)/i,
+  /openssl[-_]?rand/i
+];
+
+export function isDeployedEnv(currentEnv = 'development') {
+  const normalized =
+    String(currentEnv || '').trim().toLowerCase() || 'development';
+  return normalized !== 'development' && normalized !== 'test';
+}
+
 export function validateProductionJwtSecret(secret) {
   const trimmed = String(secret || '').trim();
   if (!trimmed) {
     throw new Error(
-      'JWT_SECRET environment variable is required in production. Generate one with: openssl rand -hex 32'
+      'JWT_SECRET environment variable is required in deployed environments (staging/production). Generate one with: openssl rand -hex 32'
     );
   }
   if (trimmed.length < 32) {
     throw new Error(
-      'JWT_SECRET must be at least 32 characters long in production. Generate one with: openssl rand -hex 32'
+      'JWT_SECRET must be at least 32 characters long in deployed environments (staging/production). Generate one with: openssl rand -hex 32'
     );
   }
-  if (WEAK_SECRETS.has(trimmed.toLowerCase())) {
+  if (
+    WEAK_SECRETS.has(trimmed.toLowerCase()) ||
+    PLACEHOLDER_SECRET_PATTERNS.some((pattern) => pattern.test(trimmed))
+  ) {
     throw new Error(
       'JWT_SECRET uses an insecure placeholder value. Generate a strong secret with: openssl rand -hex 32'
     );
@@ -77,7 +92,7 @@ export function buildCorsOrigins(envVars = process.env, currentEnv = 'developmen
     if (normalized) origins.add(normalized);
   }
 
-  if (origins.size === 0 && currentEnv !== 'production') {
+  if (origins.size === 0 && !isDeployedEnv(currentEnv)) {
     origins.add('http://localhost:5173');
     origins.add('http://127.0.0.1:5173');
   }
@@ -85,38 +100,105 @@ export function buildCorsOrigins(envVars = process.env, currentEnv = 'developmen
   return Array.from(origins);
 }
 
-const nodeEnv = process.env.NODE_ENV || 'development';
-const devFallbackSecret =
-  nodeEnv !== 'production' ? crypto.randomBytes(32).toString('hex') : '';
-
-const rawJwtSecret = process.env.JWT_SECRET || devFallbackSecret;
-const jwtSecret =
-  nodeEnv === 'production'
-    ? validateProductionJwtSecret(rawJwtSecret)
-    : rawJwtSecret;
-
-function resolveFromRoot(targetPath, defaultRel) {
-  const raw = targetPath || defaultRel;
+function resolveFromRoot(targetPath, defaultRel, rootDir = ROOT_DIR) {
+  const raw = String(targetPath || '').trim() || defaultRel;
   if (raw === ':memory:') return ':memory:';
-  return path.isAbsolute(raw) ? raw : path.resolve(ROOT_DIR, raw);
+  return path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(rootDir, raw);
 }
 
-const volumeDirRaw = String(
-  process.env.DATA_DIR || process.env.RAILWAY_VOLUME_MOUNT_PATH || ''
-).trim();
-const volumeDir = volumeDirRaw
-  ? path.isAbsolute(volumeDirRaw)
-    ? volumeDirRaw
-    : path.resolve(ROOT_DIR, volumeDirRaw)
+function isPathInsideDir(targetPath, dirPath) {
+  const relative = path.relative(dirPath, targetPath);
+  if (!relative) return true;
+  return (
+    relative !== '..' &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !relative.startsWith('../') &&
+    !path.isAbsolute(relative)
+  );
+}
+
+export function resolveStoragePaths(
+  envVars = process.env,
+  rootDir = ROOT_DIR,
+  currentEnv = 'development'
+) {
+  const volumeDirRaw = String(
+    envVars.DATA_DIR || envVars.RAILWAY_VOLUME_MOUNT_PATH || ''
+  ).trim();
+  const volumeDir = volumeDirRaw
+    ? path.isAbsolute(volumeDirRaw)
+      ? path.resolve(volumeDirRaw)
+      : path.resolve(rootDir, volumeDirRaw)
+    : '';
+
+  const defaultDbPath = volumeDir
+    ? path.join(volumeDir, 'db', 'cleaning.db')
+    : './server/data/cleaning.db';
+
+  const defaultUploadsDir = volumeDir
+    ? path.join(volumeDir, 'uploads')
+    : './server/uploads';
+
+  const explicitDbPath = String(envVars.DB_PATH || '').trim();
+  const explicitUploadsDir = String(envVars.UPLOADS_DIR || '').trim();
+
+  const dbPath = resolveFromRoot(explicitDbPath, defaultDbPath, rootDir);
+  const uploadsDir = resolveFromRoot(
+    explicitUploadsDir,
+    defaultUploadsDir,
+    rootDir
+  );
+
+  const outsideOverrides = [];
+  if (volumeDir) {
+    if (
+      explicitDbPath &&
+      explicitDbPath !== ':memory:' &&
+      !isPathInsideDir(dbPath, volumeDir)
+    ) {
+      outsideOverrides.push(`DB_PATH (${dbPath})`);
+    }
+    if (explicitUploadsDir && !isPathInsideDir(uploadsDir, volumeDir)) {
+      outsideOverrides.push(`UPLOADS_DIR (${uploadsDir})`);
+    }
+  }
+
+  if (outsideOverrides.length > 0) {
+    const message =
+      `${outsideOverrides.join(' and ')} override DATA_DIR/RAILWAY_VOLUME_MOUNT_PATH (${volumeDir}) ` +
+      'and resolve outside the persistent volume, which risks ephemeral container disk data loss. ' +
+      'Unset DB_PATH/UPLOADS_DIR or point them inside DATA_DIR.';
+
+    if (isDeployedEnv(currentEnv)) {
+      throw new Error(message);
+    }
+
+    const normalizedEnv =
+      String(currentEnv || '').trim().toLowerCase() || 'development';
+    if (normalizedEnv === 'development') {
+      console.warn(`[Config Warning] ${message}`);
+    }
+  }
+
+  return { volumeDir, dbPath, uploadsDir };
+}
+
+const nodeEnv = process.env.NODE_ENV || 'development';
+const isDeployed = isDeployedEnv(nodeEnv);
+const devFallbackSecret = !isDeployed
+  ? crypto.randomBytes(32).toString('hex')
   : '';
 
-const defaultDbPath = volumeDir
-  ? path.join(volumeDir, 'db', 'cleaning.db')
-  : './server/data/cleaning.db';
+const rawJwtSecret = process.env.JWT_SECRET || devFallbackSecret;
+const jwtSecret = isDeployed
+  ? validateProductionJwtSecret(rawJwtSecret)
+  : rawJwtSecret;
 
-const defaultUploadsDir = volumeDir
-  ? path.join(volumeDir, 'uploads')
-  : './server/uploads';
+const { volumeDir, dbPath, uploadsDir } = resolveStoragePaths(
+  process.env,
+  ROOT_DIR,
+  nodeEnv
+);
 
 const rawSameSite = String(process.env.COOKIE_SAME_SITE || 'lax')
   .trim()
@@ -131,7 +213,7 @@ if (process.env.COOKIE_SECURE === 'true') {
 } else if (process.env.COOKIE_SECURE === 'false') {
   cookieSecure = false;
 } else {
-  cookieSecure = nodeEnv === 'production';
+  cookieSecure = isDeployed;
 }
 if (cookieSameSite === 'none') {
   cookieSecure = true;
@@ -143,11 +225,12 @@ export const env = {
   host: process.env.HOST || '0.0.0.0',
   port: Number(process.env.PORT) || 4000,
   nodeEnv,
+  isDeployed,
   jwtSecret,
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
   volumeDir,
-  dbPath: resolveFromRoot(process.env.DB_PATH, defaultDbPath),
-  uploadsDir: resolveFromRoot(process.env.UPLOADS_DIR, defaultUploadsDir),
+  dbPath,
+  uploadsDir,
   clientUrl: corsOrigins[0] || 'http://localhost:5173',
   corsOrigins,
   cookieSameSite,

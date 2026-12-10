@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import multer from 'multer';
 import { AppError } from './validate.js';
-import { env } from '../config/env.js';
+import { env, isDeployedEnv } from '../config/env.js';
 
 function cleanupOrphanUpload(req) {
   if (req?.file?.path) {
@@ -75,13 +75,16 @@ export function errorHandler(err, req, res, _next) {
     console.error('[Unhandled Error]', err);
   }
 
+  const isDeployed = isDeployedEnv(env.nodeEnv);
+
   return res.status(err?.statusCode || 500).json({
     error: {
-      code: err?.code || 'INTERNAL_SERVER_ERROR',
-      message:
-        env.nodeEnv === 'production'
-          ? 'An unexpected error occurred.'
-          : err?.message || 'An unexpected error occurred.',
+      code: isDeployed
+        ? 'INTERNAL_SERVER_ERROR'
+        : err?.code || 'INTERNAL_SERVER_ERROR',
+      message: isDeployed
+        ? 'An unexpected error occurred.'
+        : err?.message || 'An unexpected error occurred.',
       details: null
     }
   });

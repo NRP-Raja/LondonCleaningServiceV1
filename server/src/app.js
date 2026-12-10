@@ -4,7 +4,7 @@ import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
-import { env } from './config/env.js';
+import { env, isDeployedEnv } from './config/env.js';
 import { getDbHealth } from './config/db.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { AppError } from './middleware/validate.js';
@@ -85,7 +85,7 @@ export function createApp(options = {}) {
         if (allowedOrigins.includes(normalized)) {
           return callback(null, true);
         }
-        if (env.nodeEnv !== 'production' && LOCAL_DEV_ORIGIN_RE.test(normalized)) {
+        if (!isDeployedEnv(env.nodeEnv) && LOCAL_DEV_ORIGIN_RE.test(normalized)) {
           return callback(null, true);
         }
         return callback(
@@ -181,7 +181,7 @@ export function createApp(options = {}) {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       return res.sendFile(indexHtmlPath);
     });
-  } else if (env.nodeEnv === 'production') {
+  } else if (isDeployedEnv(env.nodeEnv)) {
     console.warn(
       '[Warning] client/dist/index.html not found. Run "npm run build" before starting in production.'
     );

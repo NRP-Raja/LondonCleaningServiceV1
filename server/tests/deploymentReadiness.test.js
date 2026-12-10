@@ -3,15 +3,19 @@ process.env.DB_PATH = ':memory:';
 import fs from 'node:fs';
 import path from 'node:path';
 import request from 'supertest';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeDb, initDb, queryGet } from '../src/config/db.js';
 import {
   buildCorsOrigins,
   env,
+  isDeployedEnv,
+  resolveStoragePaths,
   validateProductionJwtSecret
 } from '../src/config/env.js';
+import { errorHandler } from '../src/middleware/errorHandler.js';
 import { createRateLimiter } from '../src/middleware/rateLimit.js';
 import { createApp } from '../src/app.js';
+import { sendNotification } from '../src/services/notificationService.js';
 import {
   bootstrapInitialManager,
   runSeed,
@@ -216,5 +220,274 @@ describe('Deployment Readiness (Railway & GitHub Production Hardening)', () => {
     expect(statusCode).toBe(429);
     expect(bodyPayload.error.code).toBe('RATE_LIMITED');
     expect(resMock.headers['Retry-After']).toBeTruthy();
+  });
+
+  it('rejects .env.example placeholder and common placeholder patterns in validateProductionJwtSecret', () => {
+    expect(() =>
+      validateProductionJwtSecret(
+        'replace_with_64_hex_chars_from_openssl_rand_hex_32'
+      )
+    ).toThrow(/placeholder/i);
+
+    for (const placeholder of [
+      'replace_with_a_real_64_char_secret_value_in_production',
+      'change-me-to-a-strong-secret-value-at-least-32-chars',
+      'your_secret_key_that_is_over_32_characters_long',
+      'example_jwt_secret_for_documentation_purposes_only',
+      'placeholder-secret-string-that-is-over-32-characters',
+      'output_from_openssl_rand_hex_32_goes_here_please'
+    ]) {
+      expect(() => validateProductionJwtSecret(placeholder)).toThrow(
+        /placeholder/i
+      );
+    }
+  });
+
+  it('classifies deployed vs local environments via isDeployedEnv', () => {
+    expect(isDeployedEnv()).toBe(false);
+    expect(isDeployedEnv(undefined)).toBe(false);
+    expect(isDeployedEnv('')).toBe(false);
+    expect(isDeployedEnv('   ')).toBe(false);
+    expect(isDeployedEnv('development')).toBe(false);
+    expect(isDeployedEnv('DEVELOPMENT')).toBe(false);
+    expect(isDeployedEnv('test')).toBe(false);
+    expect(isDeployedEnv('TEST')).toBe(false);
+
+    expect(isDeployedEnv('production')).toBe(true);
+    expect(isDeployedEnv('PRODUCTION')).toBe(true);
+    expect(isDeployedEnv('staging')).toBe(true);
+    expect(isDeployedEnv('STAGING')).toBe(true);
+    expect(isDeployedEnv('preview')).toBe(true);
+  });
+
+  it('does not add localhost CORS fallbacks in staging and blocks localhost origin in staging app', async () => {
+    expect(buildCorsOrigins({}, 'staging')).toEqual([]);
+    expect(buildCorsOrigins({}, 'production')).toEqual([]);
+    expect(buildCorsOrigins({}, 'development')).toEqual([
+      'http://localhost:5173',
+      'http://127.0.0.1:5173'
+    ]);
+
+    const prevNodeEnv = env.nodeEnv;
+    try {
+      env.nodeEnv = 'staging';
+      const stagingApp = createApp({
+        corsOrigins: ['https://staging.thamesmayfair.co.uk']
+      });
+      const blockedLocal = await request(stagingApp)
+        .get('/api/public/catalog')
+        .set('Origin', 'http://localhost:5173');
+      expect(blockedLocal.status).toBe(403);
+      expect(blockedLocal.body.error.code).toBe('CORS_NOT_ALLOWED');
+    } finally {
+      env.nodeEnv = prevNodeEnv;
+    }
+  });
+
+  it('blocks accidental demo seeding in staging unless ALLOW_DEMO_SEED=true with a strong SEED_DEMO_PASSWORD', () => {
+    const prevEnv = process.env.NODE_ENV;
+    const prevAllow = process.env.ALLOW_DEMO_SEED;
+    const prevDemoPass = process.env.SEED_DEMO_PASSWORD;
+
+    try {
+      process.env.NODE_ENV = 'staging';
+      delete process.env.ALLOW_DEMO_SEED;
+      delete process.env.SEED_DEMO_PASSWORD;
+
+      const stagingCounts = runSeed();
+      expect(stagingCounts.services).toBe(4);
+      expect(stagingCounts.service_addons).toBe(6);
+      expect(stagingCounts.users).toBe(0);
+      expect(stagingCounts.bookings).toBe(0);
+
+      process.env.ALLOW_DEMO_SEED = 'true';
+      process.env.SEED_DEMO_PASSWORD = 'too-short';
+      expect(() => runSeed()).toThrow(/SEED_DEMO_PASSWORD/);
+
+      process.env.SEED_DEMO_PASSWORD = 'StrongStagingSeedPassword2026!';
+      const allowedCounts = runSeed();
+      expect(allowedCounts.users).toBeGreaterThan(0);
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+      if (prevAllow === undefined) delete process.env.ALLOW_DEMO_SEED;
+      else process.env.ALLOW_DEMO_SEED = prevAllow;
+      if (prevDemoPass === undefined) delete process.env.SEED_DEMO_PASSWORD;
+      else process.env.SEED_DEMO_PASSWORD = prevDemoPass;
+    }
+  });
+
+  it('resolves persistent storage paths under DATA_DIR and guards against outside overrides in deployed envs', () => {
+    const fakeRoot = path.resolve('app-root');
+    const volumeRoot = path.resolve('/data');
+
+    const defaults = resolveStoragePaths(
+      { DATA_DIR: '/data' },
+      fakeRoot,
+      'production'
+    );
+    expect(defaults.volumeDir).toBe(volumeRoot);
+    expect(defaults.dbPath).toBe(path.join(volumeRoot, 'db', 'cleaning.db'));
+    expect(defaults.uploadsDir).toBe(path.join(volumeRoot, 'uploads'));
+
+    const railwayDefaults = resolveStoragePaths(
+      { RAILWAY_VOLUME_MOUNT_PATH: '/data' },
+      fakeRoot,
+      'staging'
+    );
+    expect(railwayDefaults.dbPath).toBe(
+      path.join(volumeRoot, 'db', 'cleaning.db')
+    );
+    expect(railwayDefaults.uploadsDir).toBe(path.join(volumeRoot, 'uploads'));
+
+    for (const deployedMode of ['production', 'staging']) {
+      expect(() =>
+        resolveStoragePaths(
+          { DATA_DIR: '/data', DB_PATH: './server/data/cleaning.db' },
+          fakeRoot,
+          deployedMode
+        )
+      ).toThrow(/DB_PATH.*DATA_DIR|RAILWAY_VOLUME_MOUNT_PATH/i);
+
+      expect(() =>
+        resolveStoragePaths(
+          { DATA_DIR: '/data', UPLOADS_DIR: './server/uploads' },
+          fakeRoot,
+          deployedMode
+        )
+      ).toThrow(/UPLOADS_DIR.*DATA_DIR|RAILWAY_VOLUME_MOUNT_PATH/i);
+
+      expect(() =>
+        resolveStoragePaths(
+          { DATA_DIR: '/data', DB_PATH: '/data2/cleaning.db' },
+          fakeRoot,
+          deployedMode
+        )
+      ).toThrow(/DB_PATH/i);
+    }
+
+    const insideVolume = resolveStoragePaths(
+      {
+        DATA_DIR: '/data',
+        DB_PATH: '/data/custom/sqlite.db',
+        UPLOADS_DIR: '/data/custom-uploads'
+      },
+      fakeRoot,
+      'production'
+    );
+    expect(insideVolume.dbPath).toBe(
+      path.resolve('/data/custom/sqlite.db')
+    );
+    expect(insideVolume.uploadsDir).toBe(
+      path.resolve('/data/custom-uploads')
+    );
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const devOverride = resolveStoragePaths(
+        { DATA_DIR: '/data', DB_PATH: './server/data/cleaning.db' },
+        fakeRoot,
+        'development'
+      );
+      expect(devOverride.dbPath).toBe(
+        path.resolve(fakeRoot, './server/data/cleaning.db')
+      );
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      warnSpy.mockRestore();
+    }
+
+    const testMemory = resolveStoragePaths(
+      { DATA_DIR: '/data', DB_PATH: ':memory:' },
+      fakeRoot,
+      'test'
+    );
+    expect(testMemory.dbPath).toBe(':memory:');
+    expect(testMemory.uploadsDir).toBe(path.join(volumeRoot, 'uploads'));
+  });
+
+  it('hides internal error codes and messages in errorHandler for staging and production', () => {
+    const prevNodeEnv = env.nodeEnv;
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    try {
+      for (const deployedMode of ['staging', 'production']) {
+        env.nodeEnv = deployedMode;
+        let statusCode = null;
+        let payload = null;
+        const resMock = {
+          status(code) {
+            statusCode = code;
+            return this;
+          },
+          json(body) {
+            payload = body;
+            return this;
+          }
+        };
+
+        const internalErr = new Error('SQLite internal failure at /data/db');
+        internalErr.code = 'E_SECRET_INTERNAL_CODE';
+
+        errorHandler(internalErr, {}, resMock, () => {});
+        expect(statusCode).toBe(500);
+        expect(payload).toEqual({
+          error: {
+            code: 'INTERNAL_SERVER_ERROR',
+            message: 'An unexpected error occurred.',
+            details: null
+          }
+        });
+      }
+
+      env.nodeEnv = 'development';
+      let devStatus = null;
+      let devPayload = null;
+      const devRes = {
+        status(code) {
+          devStatus = code;
+          return this;
+        },
+        json(body) {
+          devPayload = body;
+          return this;
+        }
+      };
+      const devErr = new Error('Detailed dev error');
+      devErr.code = 'CUSTOM_DEV_CODE';
+      errorHandler(devErr, {}, devRes, () => {});
+      expect(devStatus).toBe(500);
+      expect(devPayload.error.code).toBe('CUSTOM_DEV_CODE');
+      expect(devPayload.error.message).toBe('Detailed dev error');
+    } finally {
+      env.nodeEnv = prevNodeEnv;
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('masks recipient email addresses in email logs for staging as well as production', () => {
+    const prevEnv = process.env.NODE_ENV;
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    try {
+      for (const deployedMode of ['staging', 'production']) {
+        logSpy.mockClear();
+        process.env.NODE_ENV = deployedMode;
+        sendNotification({
+          recipientEmail: 'client.private@example.co.uk',
+          type: 'staging_mask_check',
+          title: 'Mask Check',
+          message: 'Verify log masking',
+          channel: 'email'
+        });
+
+        expect(logSpy).toHaveBeenCalledTimes(1);
+        const logged = String(logSpy.mock.calls[0][0]);
+        expect(logged).toContain('c***@example.co.uk');
+        expect(logged).not.toContain('client.private@example.co.uk');
+      }
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+      logSpy.mockRestore();
+    }
   });
 });
