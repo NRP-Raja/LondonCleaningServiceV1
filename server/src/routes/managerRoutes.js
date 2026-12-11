@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { authenticate, authorize } from '../middleware/auth.js';
+import { exportRateLimiter } from '../middleware/rateLimit.js';
 import * as managerController from '../controllers/managerController.js';
 
 const router = Router();
@@ -38,7 +39,7 @@ router.post('/payments/:id/refund', managerController.refundPaymentById);
 router.get('/reports', managerController.listReports);
 router.patch('/reports/:id', managerController.updateReportStatus);
 
-router.get('/exports/bookings', managerController.exportBookings);
-router.get('/exports/financials', managerController.exportFinancials);
+router.get('/exports/bookings', exportRateLimiter, managerController.exportBookings);
+router.get('/exports/financials', exportRateLimiter, managerController.exportFinancials);
 
 export default router;

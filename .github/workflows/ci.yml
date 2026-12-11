@@ -67,6 +67,4 @@ jobs:
         run: npm --prefix client audit --omit=dev --audit-level=high
 
       - name: Audit server production dependencies
-        # TODO(Phase 2 / SEC-7): remove continue-on-error once xlsx@^0.18.5 is replaced with exceljs
-        continue-on-error: true
         run: npm --prefix server audit --omit=dev --audit-level=high

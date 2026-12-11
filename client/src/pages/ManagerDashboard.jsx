@@ -3,13 +3,16 @@ import {
   AlertTriangle,
   BellRing,
   Calendar,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   ClipboardList,
+  Copy,
   Download,
   Edit3,
   FileSpreadsheet,
+  KeyRound,
   PoundSterling,
   RefreshCw,
   Search,
@@ -124,6 +127,8 @@ export default function ManagerDashboard() {
   const [activeTab, setActiveTab] = useState('overview');
 
   const [banner, setBanner] = useState(null); // { type: 'success'|'error'|'info', text }
+  const [issuedTempCredential, setIssuedTempCredential] = useState(null); // { email, fullName, role, temporaryPassword }
+  const [copiedTempPassword, setCopiedTempPassword] = useState(false);
 
   // Overview + Bookings state
   const [overview, setOverview] = useState(null);
@@ -262,6 +267,22 @@ export default function ManagerDashboard() {
   const showToast = useCallback((type, text) => {
     setBanner({ type, text });
   }, []);
+
+  const dismissTempCredential = useCallback(() => {
+    setIssuedTempCredential(null);
+    setCopiedTempPassword(false);
+  }, []);
+
+  const handleCopyTempPassword = async () => {
+    if (!issuedTempCredential?.temporaryPassword) return;
+    try {
+      await navigator.clipboard.writeText(issuedTempCredential.temporaryPassword);
+      setCopiedTempPassword(true);
+      setTimeout(() => setCopiedTempPassword(false), 2000);
+    } catch {
+      // Clipboard API may be unavailable; manager can copy manually from the dialog
+    }
+  };
 
   const fetchOverview = useCallback(async () => {
     setLoadingOverview(true);
@@ -428,7 +449,8 @@ export default function ManagerDashboard() {
   useEffect(() => {
     const onKeyDown = (e) => {
       if (e.key !== 'Escape') return;
-      if (lightboxReport) setLightboxReport(null);
+      if (issuedTempCredential) dismissTempCredential();
+      else if (lightboxReport) setLightboxReport(null);
       else if (refundTarget) closeRefundModal();
       else if (scheduleCleanerTarget) setScheduleCleanerTarget(null);
       else if (editCleanerTarget) setEditCleanerTarget(null);
@@ -440,6 +462,8 @@ export default function ManagerDashboard() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    issuedTempCredential,
+    dismissTempCredential,
     lightboxReport,
     refundTarget,
     scheduleCleanerTarget,
@@ -694,6 +718,10 @@ export default function ManagerDashboard() {
   // Cleaner modal handlers
   const handleCreateCleaner = async (e) => {
     e.preventDefault();
+    if (newCleanerForm.password && newCleanerForm.password.length < 12) {
+      showToast('error', 'Password must be at least 12 characters.');
+      return;
+    }
     setSavingCleaner(true);
     try {
       const res = await api.post('/api/manager/cleaners', {
@@ -708,13 +736,19 @@ export default function ManagerDashboard() {
         skills: newCleanerForm.skills,
         bio: newCleanerForm.bio
       });
-      const tempNote = res.temporaryPassword
-        ? ` Temporary password: ${res.temporaryPassword}`
-        : '';
       showToast(
         'success',
-        `Cleaner ${res.cleaner.full_name} (${res.cleaner.employee_code}) added.${tempNote}`
+        `Cleaner ${res.cleaner.full_name} (${res.cleaner.employee_code}) added.`
       );
+      if (res.temporaryPassword) {
+        setCopiedTempPassword(false);
+        setIssuedTempCredential({
+          email: res.cleaner.email,
+          fullName: res.cleaner.full_name,
+          role: 'Cleaner',
+          temporaryPassword: res.temporaryPassword
+        });
+      }
       setAddCleanerOpen(false);
       setNewCleanerForm({
         full_name: '',
@@ -750,6 +784,7 @@ export default function ManagerDashboard() {
       coverage_postcodes: (cleaner.coverage_postcodes || []).join(', '),
       skills: (cleaner.skills || []).join(', '),
       bio: cleaner.bio || '',
+      password: '',
       is_active: Boolean(cleaner.is_active)
     });
   };
@@ -757,6 +792,10 @@ export default function ManagerDashboard() {
   const handleUpdateCleaner = async (e) => {
     e.preventDefault();
     if (!editCleanerTarget || !editCleanerForm) return;
+    if (editCleanerForm.password && editCleanerForm.password.length < 12) {
+      showToast('error', 'Password must be at least 12 characters.');
+      return;
+    }
     setSavingCleaner(true);
     try {
       await api.patch(`/api/manager/cleaners/${editCleanerTarget.id}`, {
@@ -771,7 +810,8 @@ export default function ManagerDashboard() {
         coverage_postcodes: editCleanerForm.coverage_postcodes,
         skills: editCleanerForm.skills,
         bio: editCleanerForm.bio,
-        is_active: editCleanerForm.is_active
+        is_active: editCleanerForm.is_active,
+        ...(editCleanerForm.password ? { password: editCleanerForm.password } : {})
       });
       showToast('success', `Updated cleaner profile for ${editCleanerForm.full_name}.`);
       setEditCleanerTarget(null);
@@ -891,16 +931,33 @@ export default function ManagerDashboard() {
   // Customers handlers
   const handleCreateCustomer = async (e) => {
     e.preventDefault();
+    if (newCustomerForm.password && newCustomerForm.password.length < 12) {
+      showToast('error', 'Password must be at least 12 characters.');
+      return;
+    }
     setSavingCustomer(true);
     try {
-      const res = await api.post('/api/manager/customers', newCustomerForm);
-      const tempNote = res.temporaryPassword
-        ? ` Temporary password: ${res.temporaryPassword}`
-        : '';
+      const res = await api.post('/api/manager/customers', {
+        full_name: newCustomerForm.full_name,
+        email: newCustomerForm.email,
+        phone: newCustomerForm.phone || undefined,
+        default_address: newCustomerForm.default_address || undefined,
+        default_postcode: newCustomerForm.default_postcode || undefined,
+        password: newCustomerForm.password || undefined
+      });
       showToast(
         'success',
-        `Customer ${res.customer.full_name} added to directory.${tempNote}`
+        `Customer ${res.customer.full_name} added to directory.`
       );
+      if (res.temporaryPassword) {
+        setCopiedTempPassword(false);
+        setIssuedTempCredential({
+          email: res.customer.email,
+          fullName: res.customer.full_name,
+          role: 'Customer',
+          temporaryPassword: res.temporaryPassword
+        });
+      }
       setAddCustomerOpen(false);
       setNewCustomerForm({
         full_name: '',
@@ -926,6 +983,7 @@ export default function ManagerDashboard() {
       phone: cust.phone || '',
       default_address: cust.default_address || '',
       default_postcode: cust.default_postcode || '',
+      password: '',
       is_active: Boolean(cust.is_active)
     });
   };
@@ -933,12 +991,21 @@ export default function ManagerDashboard() {
   const handleUpdateCustomer = async (e) => {
     e.preventDefault();
     if (!editCustomerTarget || !editCustomerForm) return;
+    if (editCustomerForm.password && editCustomerForm.password.length < 12) {
+      showToast('error', 'Password must be at least 12 characters.');
+      return;
+    }
     setSavingCustomer(true);
     try {
-      await api.patch(
-        `/api/manager/customers/${editCustomerTarget.id}`,
-        editCustomerForm
-      );
+      await api.patch(`/api/manager/customers/${editCustomerTarget.id}`, {
+        full_name: editCustomerForm.full_name,
+        email: editCustomerForm.email,
+        phone: editCustomerForm.phone,
+        default_address: editCustomerForm.default_address,
+        default_postcode: editCustomerForm.default_postcode,
+        is_active: editCustomerForm.is_active,
+        ...(editCustomerForm.password ? { password: editCustomerForm.password } : {})
+      });
       showToast('success', `Updated customer ${editCustomerForm.full_name}.`);
       setEditCustomerTarget(null);
       await fetchCustomers();
@@ -1170,7 +1237,8 @@ export default function ManagerDashboard() {
   const ovFinancials = overview?.financials || {};
   const liveCleaners = overview?.liveCleaners || [];
   const hasOpenModal = Boolean(
-    bookingModalOpen ||
+    issuedTempCredential ||
+      bookingModalOpen ||
       addCleanerOpen ||
       editCleanerTarget ||
       scheduleCleanerTarget ||
@@ -3456,13 +3524,15 @@ export default function ManagerDashboard() {
                   </div>
                   <div className="field">
                     <label className="label" htmlFor="new-cln-password">
-                      Password (optional)
+                      Password (optional, min 12 chars)
                     </label>
                     <input
                       id="new-cln-password"
                       type="password"
+                      minLength={12}
+                      autoComplete="new-password"
                       className="input"
-                      placeholder="Auto-generated if blank"
+                      placeholder="Min 12 chars, or leave blank to auto-generate"
                       value={newCleanerForm.password}
                       onChange={(e) =>
                         setNewCleanerForm((f) => ({
@@ -3749,6 +3819,29 @@ export default function ManagerDashboard() {
                       setEditCleanerForm((f) => ({ ...f, bio: e.target.value }))
                     }
                   />
+                </div>
+                <div className="field">
+                  <label className="label" htmlFor="edit-cln-password">
+                    Reset Password (optional, min 12 chars)
+                  </label>
+                  <input
+                    id="edit-cln-password"
+                    type="password"
+                    minLength={12}
+                    autoComplete="new-password"
+                    className="input"
+                    placeholder="Leave blank to keep current password (min 12 chars to reset)"
+                    value={editCleanerForm.password || ''}
+                    onChange={(e) =>
+                      setEditCleanerForm((f) => ({
+                        ...f,
+                        password: e.target.value
+                      }))
+                    }
+                  />
+                  <span className="mgr-subline">
+                    Setting a new password immediately signs out all active sessions for this cleaner.
+                  </span>
                 </div>
                 <label className="cluster">
                   <input
@@ -4102,13 +4195,15 @@ export default function ManagerDashboard() {
                 </div>
                 <div className="field">
                   <label className="label" htmlFor="new-cust-password">
-                    Temporary Password (optional)
+                    Password (optional, min 12 chars)
                   </label>
                   <input
                     id="new-cust-password"
                     type="password"
+                    minLength={12}
+                    autoComplete="new-password"
                     className="input"
-                    placeholder="Auto-generated if left blank"
+                    placeholder="Min 12 chars, or leave blank to auto-generate"
                     value={newCustomerForm.password}
                     onChange={(e) =>
                       setNewCustomerForm((f) => ({
@@ -4240,6 +4335,29 @@ export default function ManagerDashboard() {
                       }))
                     }
                   />
+                </div>
+                <div className="field">
+                  <label className="label" htmlFor="edit-cust-password">
+                    Reset Password (optional, min 12 chars)
+                  </label>
+                  <input
+                    id="edit-cust-password"
+                    type="password"
+                    minLength={12}
+                    autoComplete="new-password"
+                    className="input"
+                    placeholder="Leave blank to keep current password (min 12 chars to reset)"
+                    value={editCustomerForm.password || ''}
+                    onChange={(e) =>
+                      setEditCustomerForm((f) => ({
+                        ...f,
+                        password: e.target.value
+                      }))
+                    }
+                  />
+                  <span className="mgr-subline">
+                    Setting a new password immediately signs out all active sessions for this customer.
+                  </span>
                 </div>
                 <label className="cluster">
                   <input
@@ -4436,6 +4554,83 @@ export default function ManagerDashboard() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {/* MODAL: ONE-TIME TEMPORARY CREDENTIAL (NON-LIVE REGION) */}
+      {issuedTempCredential && (
+        <div
+          id="temp-credential-dialog"
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="temp-credential-title"
+        >
+          <div className="modal-panel">
+            <div className="modal-header">
+              <div className="cluster" style={{ gap: '0.5rem' }}>
+                <KeyRound size={18} className="text-forest" aria-hidden="true" />
+                <h2 id="temp-credential-title">One-Time Temporary Password</h2>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                aria-label="Dismiss temporary password"
+                onClick={dismissTempCredential}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="modal-body stack-md">
+              <p className="text-sage" style={{ fontSize: '0.88rem' }}>
+                Share this temporary password securely with the new{' '}
+                {issuedTempCredential.role.toLowerCase()}. For security, it is
+                shown once and cleared from memory when dismissed.
+              </p>
+
+              <div className="mgr-detail-block">
+                <div className="mgr-detail-row">
+                  <span className="mgr-detail-label">Account Role</span>
+                  <strong>{issuedTempCredential.role}</strong>
+                </div>
+                <div className="mgr-detail-row">
+                  <span className="mgr-detail-label">Full Name</span>
+                  <strong>{issuedTempCredential.fullName}</strong>
+                </div>
+                <div className="mgr-detail-row">
+                  <span className="mgr-detail-label">Login Email</span>
+                  <span>{issuedTempCredential.email}</span>
+                </div>
+                <div className="mgr-detail-row">
+                  <span className="mgr-detail-label">Temporary Password</span>
+                  <code
+                    id="temp-credential-password"
+                    className="mgr-temp-password-code"
+                  >
+                    {issuedTempCredential.temporaryPassword}
+                  </code>
+                </div>
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button
+                id="btn-copy-temp-password"
+                type="button"
+                className="btn btn-secondary"
+                onClick={handleCopyTempPassword}
+              >
+                {copiedTempPassword ? <Check size={15} /> : <Copy size={15} />}
+                <span>{copiedTempPassword ? 'Copied' : 'Copy Password'}</span>
+              </button>
+              <button
+                id="btn-dismiss-temp-credential"
+                type="button"
+                className="btn btn-primary"
+                onClick={dismissTempCredential}
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
         </div>
       )}

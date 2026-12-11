@@ -59,6 +59,8 @@ export default function NotificationBell() {
   const containerRef = useRef(null);
   const bellButtonRef = useRef(null);
   const mountedRef = useRef(true);
+  const userRef = useRef(user);
+  userRef.current = user;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -69,16 +71,23 @@ export default function NotificationBell() {
 
   const fetchNotifications = useCallback(
     async ({ silent = false } = {}) => {
-      if (!user) return;
+      if (!user || !userRef.current) return;
       if (!silent) setLoading(true);
       try {
         const data = await api.get('/api/notifications', { limit: 30 });
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || !userRef.current) return;
         setNotifications(Array.isArray(data?.notifications) ? data.notifications : []);
         setUnreadCount(Number(data?.unreadCount || 0));
         setError('');
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || !userRef.current) return;
+        if (err?.status === 401) {
+          setOpen(false);
+          setNotifications([]);
+          setUnreadCount(0);
+          setError('');
+          return;
+        }
         if (!silent) {
           setError(err.message || 'Could not load notifications.');
         }
@@ -101,12 +110,16 @@ export default function NotificationBell() {
       return undefined;
     }
 
+    let active = true;
     fetchNotifications({ silent: false });
     const timer = setInterval(() => {
-      fetchNotifications({ silent: true });
+      if (active && userRef.current) {
+        fetchNotifications({ silent: true });
+      }
     }, POLL_INTERVAL_MS);
 
     return () => {
+      active = false;
       clearInterval(timer);
     };
   }, [user, fetchNotifications]);

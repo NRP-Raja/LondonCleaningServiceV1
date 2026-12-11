@@ -1,5 +1,6 @@
 import { queryGet } from '../config/db.js';
 import * as notificationModel from '../models/notificationModel.js';
+import * as auditModel from '../models/auditModel.js';
 import * as notificationService from '../services/notificationService.js';
 import { AppError, asyncHandler } from '../middleware/validate.js';
 
@@ -96,6 +97,19 @@ export const runReminders = asyncHandler(async (req, res) => {
   }
 
   const result = notificationService.dispatchUpcomingReminders(targetNow);
+
+  auditModel.recordAuditLog({
+    actorUserId: req.user?.id ?? null,
+    actorRole: req.user?.role ?? 'manager',
+    action: 'notifications.reminders_run',
+    targetType: 'notification',
+    targetId: 'reminders',
+    metadata: {
+      sent_count: Number(result.sentCount ?? 0),
+      skipped_count: Number(result.skippedCount ?? 0),
+      target_now: targetNow.toISOString()
+    }
+  });
 
   res.json({
     sentCount: result.sentCount,

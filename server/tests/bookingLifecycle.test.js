@@ -261,17 +261,35 @@ describe('End-to-End Connected Booking Lifecycle', () => {
     expect(completionUploadRes.status).toBe(201);
     const completionReport = completionUploadRes.body.report;
     expect(completionReport.report_type).toBe('completion');
-    expect(completionReport.photo_url).toMatch(/^\/uploads\/.+\.png$/);
-
-    const uploadedDiskPath = path.join(
-      env.uploadsDir,
-      path.basename(completionReport.photo_url)
+    expect(completionReport.photo_url).toMatch(
+      /^\/api\/uploads\/.+\.png\?exp=\d+&sig=[a-f0-9]+$/
     );
+
+    const signedUploadPathname = new URL(
+      completionReport.photo_url,
+      'http://localhost'
+    ).pathname;
+    const uploadedFilename = path.basename(signedUploadPathname);
+    const uploadedDiskPath = path.join(env.uploadsDir, uploadedFilename);
     createdUploadFiles.push(uploadedDiskPath);
     expect(fs.existsSync(uploadedDiskPath)).toBe(true);
 
+    // Direct unauthenticated /uploads/<file> must be disabled (404)
+    const directUploadRes = await request(app).get(
+      `/uploads/${uploadedFilename}`
+    );
+    expect(directUploadRes.status).toBe(404);
+    expect(directUploadRes.body.error.code).toBe('FILE_NOT_FOUND');
+
+    // Unsigned unauthenticated /api/uploads/<file> must be rejected (401)
+    const unsignedPhotoRes = await request(app).get(signedUploadPathname);
+    expect(unsignedPhotoRes.status).toBe(401);
+    expect(unsignedPhotoRes.body.error.code).toBe('UNAUTHORIZED');
+
+    // Signed URL succeeds with nosniff header
     const servedPhotoRes = await request(app).get(completionReport.photo_url);
     expect(servedPhotoRes.status).toBe(200);
+    expect(servedPhotoRes.headers['x-content-type-options']).toBe('nosniff');
 
     // Submit internal issue report on the same job
     const issueReportRes = await request(app)
@@ -322,7 +340,17 @@ describe('End-to-End Connected Booking Lifecycle', () => {
     const custBooking = custDetailRes.body.booking;
     expect(custBooking.status).toBe('completed');
     expect(custBooking.reports.length).toBe(1);
-    expect(custBooking.reports[0].photo_url).toBe(completionReport.photo_url);
+    expect(custBooking.reports[0].photo_url).toMatch(
+      /^\/api\/uploads\/.+\.png\?exp=\d+&sig=[a-f0-9]+$/
+    );
+    expect(
+      new URL(custBooking.reports[0].photo_url, 'http://localhost').pathname
+    ).toBe(signedUploadPathname);
+    const custServedPhotoRes = await request(app).get(
+      custBooking.reports[0].photo_url
+    );
+    expect(custServedPhotoRes.status).toBe(200);
+    expect(custServedPhotoRes.headers['x-content-type-options']).toBe('nosniff');
     expect(custBooking.reports[0].report_type).toBe('completion');
 
     const custBodyStr = JSON.stringify(custDetailRes.body);

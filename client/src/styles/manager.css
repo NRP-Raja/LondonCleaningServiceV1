@@ -589,6 +589,20 @@
   margin-top: 0.15rem;
 }
 
+.mgr-temp-password-code {
+  display: inline-block;
+  padding: 0.25rem 0.55rem;
+  border-radius: var(--radius-xs);
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-strong);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--brand-forest);
+  letter-spacing: 0.02em;
+  user-select: all;
+}
+
 @media (max-width: 1024px) {
   .mgr-filter-bar {
     grid-template-columns: repeat(2, minmax(0, 1fr));

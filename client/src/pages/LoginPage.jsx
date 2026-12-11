@@ -16,14 +16,16 @@ export default function LoginPage() {
     searchParams.get('mode') === 'register' ? 'register' : 'login';
   const [mode, setMode] = useState(initialMode);
 
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(
+    String(location.state?.email || '').trim()
+  );
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
   const [defaultAddress, setDefaultAddress] = useState('');
   const [defaultPostcode, setDefaultPostcode] = useState('');
   const [guestRef, setGuestRef] = useState(
-    searchParams.get('ref') || ''
+    String(location.state?.referenceCode || '').trim()
   );
 
   const [submitting, setSubmitting] = useState(false);
@@ -47,6 +49,12 @@ export default function LoginPage() {
   async function handleSubmit(e) {
     e.preventDefault();
     setError('');
+
+    if (mode === 'register' && password.length < 12) {
+      setError('Password must be at least 12 characters.');
+      return;
+    }
+
     setSubmitting(true);
 
     try {
@@ -63,14 +71,17 @@ export default function LoginPage() {
           default_postcode: defaultPostcode.trim() || undefined
         });
 
-        // Automatically link matching guest bookings if email or reference matches
-        try {
-          await api.post('/api/auth/claim-guest', {
-            reference_code: guestRef.trim() || undefined,
-            email: email.trim()
-          });
-        } catch {
-          // Non-blocking: customer can still claim from dashboard
+        // Only claim a guest booking when an explicit reference code was supplied
+        const cleanGuestRef = guestRef.trim();
+        if (cleanGuestRef) {
+          try {
+            await api.post('/api/auth/claim-guest', {
+              reference_code: cleanGuestRef,
+              email: email.trim()
+            });
+          } catch {
+            // Non-blocking: customer can still claim from dashboard
+          }
         }
       }
 
@@ -229,9 +240,9 @@ export default function LoginPage() {
                   placeholder={
                     mode === 'login'
                       ? 'Enter your password'
-                      : 'Minimum 6 characters'
+                      : 'Minimum 12 characters'
                   }
-                  minLength={6}
+                  minLength={mode === 'register' ? 12 : undefined}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   required

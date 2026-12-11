@@ -5,6 +5,7 @@ import * as availabilityModel from '../models/availabilityModel.js';
 import * as jobReportModel from '../models/jobReportModel.js';
 import * as userModel from '../models/userModel.js';
 import * as workflowService from '../services/workflowService.js';
+import { signUploadUrl } from '../utils/uploadUrls.js';
 import {
   AppError,
   asyncHandler,
@@ -80,11 +81,21 @@ function toOwnCleanerProfile(row, user) {
   };
 }
 
+function signReportPhotoUrl(report) {
+  if (!report) return report;
+  return {
+    ...report,
+    photo_url: report.photo_url ? signUploadUrl(report.photo_url) : null
+  };
+}
+
 function toEnrichedCleanerJob(row, cleanerId) {
   if (!row) return null;
   const withReports = {
     ...row,
-    own_reports: jobReportModel.listReportsByBooking(row.id, { cleanerId })
+    own_reports: jobReportModel
+      .listReportsByBooking(row.id, { cleanerId })
+      .map(signReportPhotoUrl)
   };
   const view = bookingModel.toCleanerBookingView(withReports);
   if (Array.isArray(view.addons)) {
@@ -275,7 +286,7 @@ export const submitJobReport = asyncHandler(async (req, res) => {
       photoUrl
     });
 
-    res.status(201).json({ report });
+    res.status(201).json({ report: signReportPhotoUrl(report) });
   } catch (err) {
     cleanupUploadedFile(req.file);
     throw err;

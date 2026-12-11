@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowRight,
@@ -89,11 +89,11 @@ function formatEventLabel(event) {
 }
 
 export default function GuestLookupPage() {
-  const [searchParams] = useSearchParams();
+  const location = useLocation();
   const { user, register } = useAuth();
 
-  const initialRef = searchParams.get('ref') || searchParams.get('reference') || '';
-  const initialEmail = searchParams.get('email') || '';
+  const initialRef = String(location.state?.referenceCode || '').trim();
+  const initialEmail = String(location.state?.email || '').trim();
 
   const [referenceCode, setReferenceCode] = useState(initialRef);
   const [email, setEmail] = useState(initialEmail);
@@ -252,12 +252,18 @@ export default function GuestLookupPage() {
         reference_code: booking.reference_code,
         email: lookupEmail
       });
+      if (!res?.claimedCount) {
+        setClaimError(
+          'No unclaimed guest booking matched that reference code for your account email.'
+        );
+        return;
+      }
       setClaimSuccess(
-        res?.claimedCount > 0
-          ? `Booking ${booking.reference_code} is now linked to ${user.email}.`
-          : `Booking ${booking.reference_code} is linked to your account.`
+        `Booking ${booking.reference_code} is now linked to ${user.email}.`
       );
-      await performLookup(booking.reference_code, lookupEmail);
+      setBooking((prev) =>
+        prev ? { ...prev, is_guest: false, customer_id: user.id } : prev
+      );
     } catch (err) {
       setClaimError(err.message || 'Could not claim booking to your account.');
     } finally {
@@ -272,14 +278,14 @@ export default function GuestLookupPage() {
       setClaimError('Please enter your full name.');
       return;
     }
-    if (claimPassword.length < 6) {
-      setClaimError('Password must be at least 6 characters.');
+    if (claimPassword.length < 12) {
+      setClaimError('Password must be at least 12 characters.');
       return;
     }
 
     setClaiming(true);
     try {
-      await register({
+      const createdUser = await register({
         email: lookupEmail,
         password: claimPassword,
         full_name: claimName.trim(),
@@ -294,7 +300,11 @@ export default function GuestLookupPage() {
       setClaimSuccess(
         `Account created and ${booking.reference_code} saved to your Customer Dashboard.`
       );
-      await performLookup(booking.reference_code, lookupEmail);
+      setBooking((prev) =>
+        prev
+          ? { ...prev, is_guest: false, customer_id: createdUser?.id ?? 1 }
+          : prev
+      );
     } catch (err) {
       setClaimError(
         err.message || 'Unable to create account and link booking.'
@@ -803,14 +813,15 @@ export default function GuestLookupPage() {
 
                         <div className="field">
                           <label className="label" htmlFor="claim-password-input">
-                            Choose Password (min 6 chars)
+                            Choose Password (min 12 chars)
                           </label>
                           <input
                             id="claim-password-input"
                             type="password"
-                            minLength={6}
+                            minLength={12}
+                            autoComplete="new-password"
                             className="input"
-                            placeholder="Create password"
+                            placeholder="Minimum 12 characters"
                             value={claimPassword}
                             onChange={(e) => setClaimPassword(e.target.value)}
                             required
@@ -834,9 +845,8 @@ export default function GuestLookupPage() {
                         <div style={{ textAlign: 'center', fontSize: '0.82rem' }}>
                           Already registered?{' '}
                           <Link
-                            to={`/login?ref=${encodeURIComponent(
-                              booking.reference_code
-                            )}`}
+                            to="/login"
+                            state={{ referenceCode: booking.reference_code }}
                             className="text-forest"
                             style={{ fontWeight: 600 }}
                           >

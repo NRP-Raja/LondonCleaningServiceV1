@@ -447,4 +447,120 @@ describe('RBAC, Ownership & Data Isolation', () => {
       .filter((f) => f !== '.gitkeep' && !uploadsBefore.has(f));
     expect(remainingUploads).toEqual([]);
   });
+
+  it('forbids a cleaner account from accessing ALL 24 managerRoutes endpoints and POST /api/notifications/reminders/run (403)', async () => {
+    const ameliaAuth = await loginAs(app, 'amelia.clark@thamesmayfair.co.uk');
+    const rescheduleDate = futureDateStr(9);
+
+    // Exhaustive matrix covering every single route in server/src/routes/managerRoutes.js (24 routes)
+    // plus manager-only POST /api/notifications/reminders/run
+    const forbiddenManagerEndpoints = [
+      ['get', '/api/manager/overview'],
+      ['get', '/api/manager/bookings'],
+      ['get', '/api/manager/bookings/1'],
+      ['patch', '/api/manager/bookings/1/assign', { cleaner_id: ameliaAuth.user.id }],
+      ['post', '/api/manager/bookings/1/cancel', { reason: 'Cleaner unauthorised cancel' }],
+      [
+        'post',
+        '/api/manager/bookings/1/reschedule',
+        { scheduled_date: rescheduleDate, scheduled_time: '11:00' }
+      ],
+      ['get', '/api/manager/customers'],
+      [
+        'post',
+        '/api/manager/customers',
+        { email: 'unauth.cust@example.co.uk', full_name: 'Unauth Customer' }
+      ],
+      ['patch', '/api/manager/customers/5', { full_name: 'Unauth Rename' }],
+      ['get', '/api/manager/cleaners'],
+      [
+        'post',
+        '/api/manager/cleaners',
+        { email: 'unauth.cln@example.co.uk', full_name: 'Unauth Cleaner' }
+      ],
+      ['patch', '/api/manager/cleaners/2', { hourly_rate_pence: 99999 }],
+      ['put', '/api/manager/cleaners/2/availability', { slots: [] }],
+      ['get', '/api/manager/services'],
+      ['patch', '/api/manager/services/1', { base_price_pence: 100 }],
+      ['patch', '/api/manager/addons/1', { price_pence: 100 }],
+      ['get', '/api/manager/settings'],
+      ['put', '/api/manager/settings', { vat_rate_percent: 0 }],
+      ['get', '/api/manager/financials'],
+      ['post', '/api/manager/payments/1/refund', { amount_pence: 100 }],
+      ['get', '/api/manager/reports'],
+      ['patch', '/api/manager/reports/1', { status: 'resolved' }],
+      ['get', '/api/manager/exports/bookings?format=csv'],
+      ['get', '/api/manager/exports/financials?format=xlsx'],
+      ['post', '/api/notifications/reminders/run', {}]
+    ];
+
+    expect(forbiddenManagerEndpoints).toHaveLength(25);
+
+    for (const [method, url, body] of forbiddenManagerEndpoints) {
+      let req = request(app)
+        [method](url)
+        .set('Authorization', `Bearer ${ameliaAuth.token}`);
+      if (body !== undefined) {
+        req = req.send(body);
+      }
+      const res = await req;
+      expect(
+        res.status,
+        `Cleaner ${method.toUpperCase()} ${url} must return 403`
+      ).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    }
+  });
+
+  it('isolates PATCH /api/notifications/:id/read across users (Customer A cannot mark Customer B notification read)', async () => {
+    const oliverAuth = await loginAs(app, 'oliver.bennett@example.co.uk');
+    const priyaAuth = await loginAs(app, 'priya.sharma@example.co.uk');
+
+    const oliverNotifsRes = await request(app)
+      .get('/api/notifications')
+      .set('Authorization', `Bearer ${oliverAuth.token}`);
+    expect(oliverNotifsRes.status).toBe(200);
+    const oliverUnread = oliverNotifsRes.body.notifications.find(
+      (n) => !n.is_read
+    );
+    expect(oliverUnread).toBeTruthy();
+
+    const priyaNotifsRes = await request(app)
+      .get('/api/notifications')
+      .set('Authorization', `Bearer ${priyaAuth.token}`);
+    expect(priyaNotifsRes.status).toBe(200);
+    const priyaNotif = priyaNotifsRes.body.notifications[0];
+    expect(priyaNotif).toBeTruthy();
+
+    // Priya cannot mark Oliver's notification read
+    const crossReadRes1 = await request(app)
+      .patch(`/api/notifications/${oliverUnread.id}/read`)
+      .set('Authorization', `Bearer ${priyaAuth.token}`);
+    expect(crossReadRes1.status).toBe(403);
+    expect(crossReadRes1.body.error.code).toBe('FORBIDDEN');
+
+    // Oliver's notification must remain unread
+    const oliverCheckRes = await request(app)
+      .get('/api/notifications')
+      .set('Authorization', `Bearer ${oliverAuth.token}`);
+    expect(oliverCheckRes.status).toBe(200);
+    const stillUnread = oliverCheckRes.body.notifications.find(
+      (n) => n.id === oliverUnread.id
+    );
+    expect(Boolean(stillUnread.is_read)).toBe(false);
+
+    // Oliver cannot mark Priya's notification read
+    const crossReadRes2 = await request(app)
+      .patch(`/api/notifications/${priyaNotif.id}/read`)
+      .set('Authorization', `Bearer ${oliverAuth.token}`);
+    expect(crossReadRes2.status).toBe(403);
+    expect(crossReadRes2.body.error.code).toBe('FORBIDDEN');
+
+    // Oliver can mark his own notification read
+    const ownReadRes = await request(app)
+      .patch(`/api/notifications/${oliverUnread.id}/read`)
+      .set('Authorization', `Bearer ${oliverAuth.token}`);
+    expect(ownReadRes.status).toBe(200);
+    expect(Boolean(ownReadRes.body.notification.is_read)).toBe(true);
+  });
 });

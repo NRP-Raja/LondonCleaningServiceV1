@@ -2,6 +2,52 @@ const API_BASE_URL = String(import.meta.env.VITE_API_BASE_URL || '')
   .trim()
   .replace(/\/+$/, '');
 
+const CSRF_HEADERS = Object.freeze({
+  'X-Requested-With': 'XMLHttpRequest'
+});
+
+const AUTH_401_IGNORED_PATHS = new Set([
+  '/api/auth/login',
+  '/api/auth/register',
+  '/api/auth/session'
+]);
+
+const unauthorizedListeners = new Set();
+
+export function onUnauthorized(listener) {
+  if (typeof listener !== 'function') {
+    return () => {};
+  }
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
+function getNormalizedPathname(path) {
+  const raw = String(path || '').trim();
+  try {
+    const parsed = new URL(raw, 'http://localhost');
+    return parsed.pathname.replace(/\/+$/, '') || '/';
+  } catch {
+    return raw.split('?')[0].replace(/\/+$/, '') || '/';
+  }
+}
+
+function notifyUnauthorized(path, error) {
+  const pathname = getNormalizedPathname(path);
+  if (AUTH_401_IGNORED_PATHS.has(pathname)) {
+    return;
+  }
+  for (const listener of unauthorizedListeners) {
+    try {
+      listener(error, pathname);
+    } catch {
+      // Keep API error handling isolated from listener errors
+    }
+  }
+}
+
 export function resolveAssetUrl(assetPath) {
   if (!assetPath) return '';
   if (/^(https?:|data:|blob:)/i.test(assetPath)) return assetPath;
@@ -70,8 +116,8 @@ async function request(path, options = {}) {
     typeof FormData !== 'undefined' && body instanceof FormData;
 
   const finalHeaders = isFormData
-    ? { ...safeHeaders }
-    : { 'Content-Type': 'application/json', ...safeHeaders };
+    ? { ...safeHeaders, ...CSRF_HEADERS }
+    : { 'Content-Type': 'application/json', ...safeHeaders, ...CSRF_HEADERS };
 
   const res = await fetch(url, {
     credentials: 'include',
@@ -86,7 +132,11 @@ async function request(path, options = {}) {
   });
 
   if (!res.ok) {
-    throw await parseErrorResponse(res);
+    const err = await parseErrorResponse(res);
+    if (res.status === 401) {
+      notifyUnauthorized(path, err);
+    }
+    throw err;
   }
 
   if (res.status === 204) return null;
@@ -114,10 +164,15 @@ export const api = {
     const url = buildUrl(path, params);
     const res = await fetch(url, {
       method: 'GET',
-      credentials: 'include'
+      credentials: 'include',
+      headers: { ...CSRF_HEADERS }
     });
     if (!res.ok) {
-      throw await parseErrorResponse(res);
+      const err = await parseErrorResponse(res);
+      if (res.status === 401) {
+        notifyUnauthorized(path, err);
+      }
+      throw err;
     }
 
     const disposition = res.headers.get('content-disposition') || '';

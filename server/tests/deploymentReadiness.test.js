@@ -16,6 +16,7 @@ import { errorHandler } from '../src/middleware/errorHandler.js';
 import { createRateLimiter } from '../src/middleware/rateLimit.js';
 import { createApp } from '../src/app.js';
 import { sendNotification } from '../src/services/notificationService.js';
+import { signUploadUrl } from '../src/utils/uploadUrls.js';
 import {
   bootstrapInitialManager,
   runSeed,
@@ -53,6 +54,8 @@ describe('Deployment Readiness (Railway & GitHub Production Hardening)', () => {
       expect(res.body.migrationsApplied).toBeGreaterThanOrEqual(1);
       expect(res.body.uploadsWritable).toBe(true);
       expect(typeof res.body.uptimeSeconds).toBe('number');
+      expect(res.body).not.toHaveProperty('environment');
+      expect(res.body).not.toHaveProperty('journalMode');
 
       const serialized = JSON.stringify(res.body);
       expect(serialized).not.toContain('cleaning.db');
@@ -164,17 +167,35 @@ describe('Deployment Readiness (Railway & GitHub Production Hardening)', () => {
     }
   });
 
-  it('enforces rate limiting (429) and safe /uploads headers + JSON 404 for missing files', async () => {
-    // Upload static security checks
+  it('enforces rate limiting (429), disables public /uploads, and serves signed /api/uploads with nosniff + JSON 404 for missing files', async () => {
+    // Public static /uploads is disabled (404)
     const missingRes = await request(app).get('/uploads/does-not-exist.jpg');
     expect(missingRes.status).toBe(404);
     expect(missingRes.body.error.code).toBe('FILE_NOT_FOUND');
 
     const tempFile = `deploy-check-${Date.now()}.png`;
     fs.writeFileSync(path.join(env.uploadsDir, tempFile), Buffer.from('pngdata'));
-    const uploadRes = await request(app).get(`/uploads/${tempFile}`);
+
+    const publicUploadRes = await request(app).get(`/uploads/${tempFile}`);
+    expect(publicUploadRes.status).toBe(404);
+    expect(publicUploadRes.body.error.code).toBe('FILE_NOT_FOUND');
+
+    // Unsigned unauthenticated /api/uploads/<file> returns 401
+    const unsignedUploadRes = await request(app).get(`/api/uploads/${tempFile}`);
+    expect(unsignedUploadRes.status).toBe(401);
+    expect(unsignedUploadRes.body.error.code).toBe('UNAUTHORIZED');
+
+    // Valid signed /api/uploads/<file>?exp=...&sig=... returns 200 with nosniff
+    const signedTempUrl = signUploadUrl(tempFile);
+    const uploadRes = await request(app).get(signedTempUrl);
     expect(uploadRes.status).toBe(200);
     expect(uploadRes.headers['x-content-type-options']).toBe('nosniff');
+
+    // Valid signed URL for missing file returns 404 FILE_NOT_FOUND
+    const signedMissingUrl = signUploadUrl('does-not-exist.jpg');
+    const signedMissingRes = await request(app).get(signedMissingUrl);
+    expect(signedMissingRes.status).toBe(404);
+    expect(signedMissingRes.body.error.code).toBe('FILE_NOT_FOUND');
 
     // Rate limiter test (active even in test mode when skipInTest: false)
     const testLimiter = createRateLimiter({

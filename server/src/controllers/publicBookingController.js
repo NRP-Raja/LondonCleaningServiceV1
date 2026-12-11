@@ -5,6 +5,8 @@ import * as idempotencyModel from '../models/idempotencyModel.js';
 import * as pricingService from '../services/pricingService.js';
 import * as policyService from '../services/policyService.js';
 import * as workflowService from '../services/workflowService.js';
+import { guestReferenceTracker } from '../middleware/rateLimit.js';
+import { signUploadUrl } from '../utils/uploadUrls.js';
 import {
   AppError,
   asyncHandler,
@@ -16,6 +18,23 @@ import {
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+const CUSTOMER_SAFE_EVENT_METADATA_KEYS = new Set([
+  'reference_code',
+  'total_price_pence',
+  'amount_pence',
+  'card_last4',
+  'cleaner_name',
+  'previous_date',
+  'previous_time',
+  'scheduled_date',
+  'scheduled_time',
+  'refund_percent',
+  'refund_amount_pence',
+  'report_type',
+  'title',
+  'has_photo'
+]);
+
 function extractIdempotencyKey(req) {
   const primary = req.get('Idempotency-Key');
   if (primary !== undefined) return primary;
@@ -24,32 +43,52 @@ function extractIdempotencyKey(req) {
   return null;
 }
 
-function sanitizeEventForCustomer(event) {
+export function sanitizeEventForCustomer(event) {
+  const rawMetadata =
+    event?.metadata && typeof event.metadata === 'object' ? event.metadata : {};
+  const safeMetadata = {};
+  for (const key of CUSTOMER_SAFE_EVENT_METADATA_KEYS) {
+    if (rawMetadata[key] !== undefined && rawMetadata[key] !== null) {
+      safeMetadata[key] = rawMetadata[key];
+    }
+  }
+
   return {
     id: event.id,
     booking_id: event.booking_id,
     actor_role: event.actor_role,
-    actor_name: event.actor_name ?? null,
     event_type: event.event_type,
     from_status: event.from_status,
     to_status: event.to_status,
-    metadata: event.metadata ?? {},
+    metadata: safeMetadata,
     created_at: event.created_at
   };
 }
 
-function sanitizeCompletionReport(report) {
+export function sanitizeReportForCustomer(report) {
   return {
     id: report.id,
     booking_id: report.booking_id,
     report_type: report.report_type,
     title: report.title,
     notes: report.notes ?? '',
-    photo_url: report.photo_url ?? null,
+    photo_url: report.photo_url ? signUploadUrl(report.photo_url) : null,
     status: report.status,
     cleaner_name: report.cleaner_name ?? null,
     created_at: report.created_at
   };
+}
+
+function assertGuestReferenceNotLocked(referenceCode, res) {
+  const lockoutStatus = guestReferenceTracker.check(referenceCode);
+  if (!lockoutStatus.allowed) {
+    res.setHeader('Retry-After', String(lockoutStatus.retryAfterSec));
+    throw new AppError(
+      429,
+      'RATE_LIMITED',
+      'Too many failed attempts for this booking reference. Please try again shortly.'
+    );
+  }
 }
 
 const CUSTOMER_HIDDEN_EVENT_TYPES = new Set([
@@ -63,7 +102,7 @@ export function enrichCustomerBooking(row, { includeEvents = false } = {}) {
   const completionReports = jobReportModel
     .listReportsByBooking(row.id)
     .filter((r) => r.report_type === 'completion')
-    .map(sanitizeCompletionReport);
+    .map(sanitizeReportForCustomer);
 
   const enriched = {
     ...view,
@@ -256,14 +295,18 @@ export const guestLookup = asyncHandler(async (req, res) => {
     );
   }
 
+  assertGuestReferenceNotLocked(referenceCode, res);
+
   const booking = bookingModel.findGuestBooking(referenceCode, email);
   if (!booking) {
+    guestReferenceTracker.recordFailure(referenceCode);
     throw new AppError(
       404,
       'BOOKING_NOT_FOUND',
       'No booking was found matching that reference code and email address.'
     );
   }
+  guestReferenceTracker.reset(referenceCode);
 
   res.json({
     booking: enrichCustomerBooking(booking, { includeEvents: true })
@@ -288,14 +331,18 @@ export const cancelGuestBooking = asyncHandler(async (req, res) => {
     );
   }
 
+  assertGuestReferenceNotLocked(referenceCode, res);
+
   const booking = bookingModel.findGuestBooking(referenceCode, email);
   if (!booking) {
+    guestReferenceTracker.recordFailure(referenceCode);
     throw new AppError(
       404,
       'BOOKING_NOT_FOUND',
       'No booking was found matching that reference code and email address.'
     );
   }
+  guestReferenceTracker.reset(referenceCode);
 
   const result = await workflowService.cancelBooking({
     bookingId: booking.id,
@@ -354,14 +401,18 @@ export const rescheduleGuestBooking = asyncHandler(async (req, res) => {
     );
   }
 
+  assertGuestReferenceNotLocked(referenceCode, res);
+
   const booking = bookingModel.findGuestBooking(referenceCode, email);
   if (!booking) {
+    guestReferenceTracker.recordFailure(referenceCode);
     throw new AppError(
       404,
       'BOOKING_NOT_FOUND',
       'No booking was found matching that reference code and email address.'
     );
   }
+  guestReferenceTracker.reset(referenceCode);
 
   const { booking: updated } = await workflowService.rescheduleBooking({
     bookingId: booking.id,

@@ -92,6 +92,31 @@ export function listReports({
   );
 }
 
+export function findReportByPhotoFilename(filename) {
+  if (!filename || typeof filename !== 'string') return null;
+  const clean = filename.trim();
+  if (!clean) return null;
+  return queryGet(
+    `SELECT
+       jr.*,
+       u.full_name AS cleaner_name,
+       b.reference_code,
+       b.postcode,
+       b.scheduled_date,
+       b.customer_id AS booking_customer_id,
+       b.cleaner_id AS booking_cleaner_id,
+       b.is_guest AS booking_is_guest,
+       b.status AS booking_status
+     FROM job_reports jr
+     JOIN users u ON u.id = jr.cleaner_id
+     JOIN bookings b ON b.id = jr.booking_id
+     WHERE jr.photo_url IN (?, ?)
+     ORDER BY jr.id DESC
+     LIMIT 1`,
+    [`/uploads/${clean}`, `/api/uploads/${clean}`]
+  );
+}
+
 export function updateReportStatus(id, status) {
   execute('UPDATE job_reports SET status = ? WHERE id = ?', [status, id]);
   return findReportById(id);

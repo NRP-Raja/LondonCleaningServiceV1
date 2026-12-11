@@ -126,9 +126,14 @@ function assertBookingAccess({ booking, actorRole, actorUser, guestEmail }) {
   }
 
   if (role === 'guest') {
-    const expectedEmail = String(
-      booking.guest_email || booking.registered_customer_email || ''
-    )
+    if (!Boolean(booking.is_guest) || booking.customer_id !== null) {
+      throw new AppError(
+        403,
+        'FORBIDDEN',
+        'Guest access is not permitted for this booking.'
+      );
+    }
+    const expectedEmail = String(booking.guest_email || '')
       .trim()
       .toLowerCase();
     const providedEmail = String(guestEmail || '').trim().toLowerCase();

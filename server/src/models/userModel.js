@@ -101,6 +101,17 @@ export function updateUser(id, fields = {}) {
   return findById(id);
 }
 
+export function bumpTokenVersion(userId) {
+  execute(
+    `UPDATE users
+     SET token_version = COALESCE(token_version, 0) + 1,
+         updated_at = datetime('now')
+     WHERE id = ?`,
+    [userId]
+  );
+  return findById(userId);
+}
+
 export function listUsers({ role, isActive } = {}) {
   const conditions = [];
   const params = [];

@@ -123,11 +123,13 @@ export function toCustomerBookingView(row) {
  * Cleaner view:
  * NEVER exposes customer payment card details, pricing breakdown
  * (subtotal_pence / vat_pence / total_price_pence), or other cleaners' details.
- * Exposes customer phone ONLY when booking is not completed or cancelled.
+ * Redacts customer phone, address_line2, and cleaning_instructions (access/lockbox
+ * codes) once a booking is completed or cancelled.
  */
 export function toCleanerBookingView(row) {
   if (!row) return null;
-  const hidePhone = row.status === 'completed' || row.status === 'cancelled';
+  const redactSensitive =
+    row.status === 'completed' || row.status === 'cancelled';
   const customerName = row.registered_customer_name || row.guest_name || 'Client';
   const rawPhone = row.registered_customer_phone || row.guest_phone || null;
   const sanitizedAddons = parseAddons(row.addons_json).map((addon) =>
@@ -151,9 +153,9 @@ export function toCleanerBookingView(row) {
     status: row.status,
     cleaner_acknowledged: Boolean(row.cleaner_acknowledged),
     customer_name: customerName,
-    customer_phone: hidePhone ? null : rawPhone,
+    customer_phone: redactSensitive ? null : rawPhone,
     address_line1: row.address_line1,
-    address_line2: row.address_line2 ?? '',
+    address_line2: redactSensitive ? '' : (row.address_line2 ?? ''),
     city: row.city,
     postcode: row.postcode,
     scheduled_date: row.scheduled_date,
@@ -168,7 +170,9 @@ export function toCleanerBookingView(row) {
     square_footage: row.square_footage,
     addons: sanitizedAddons,
     addons_json: JSON.stringify(sanitizedAddons),
-    cleaning_instructions: row.cleaning_instructions ?? '',
+    cleaning_instructions: redactSensitive
+      ? ''
+      : (row.cleaning_instructions ?? ''),
     completed_at: row.completed_at ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at
@@ -233,7 +237,9 @@ export function findGuestBooking(referenceCode, email) {
   return queryGet(
     `${BASE_BOOKING_SELECT}
      WHERE upper(b.reference_code) = upper(?)
-       AND lower(COALESCE(b.guest_email, cu.email, '')) = lower(?)`,
+       AND b.is_guest = 1
+       AND b.customer_id IS NULL
+       AND lower(b.guest_email) = lower(?)`,
     [String(referenceCode).trim(), String(email).trim()]
   );
 }
@@ -520,30 +526,25 @@ export function claimGuestBookings({ customerId, email, referenceCode = null }) 
     const cleanEmail = email ? String(email).trim().toLowerCase() : null;
     const cleanRef = referenceCode ? String(referenceCode).trim().toUpperCase() : null;
 
-    let candidates = [];
-    if (cleanRef && cleanEmail) {
-      candidates = queryAll(
-        `SELECT * FROM bookings
-         WHERE customer_id IS NULL
-           AND upper(reference_code) = ?
-           AND lower(guest_email) = ?`,
-        [cleanRef, cleanEmail]
-      );
-    } else if (cleanEmail) {
-      candidates = queryAll(
-        `SELECT * FROM bookings
-         WHERE customer_id IS NULL
-           AND lower(guest_email) = ?`,
-        [cleanEmail]
-      );
+    if (!cleanRef || !cleanEmail) {
+      return [];
     }
+
+    const candidates = queryAll(
+      `SELECT * FROM bookings
+       WHERE customer_id IS NULL
+         AND is_guest = 1
+         AND upper(reference_code) = ?
+         AND lower(guest_email) = ?`,
+      [cleanRef, cleanEmail]
+    );
 
     const claimedIds = [];
     for (const row of candidates) {
       const claimRes = execute(
         `UPDATE bookings
-         SET customer_id = ?, is_guest = 0, version = version + 1, updated_at = datetime('now')
-         WHERE id = ? AND customer_id IS NULL`,
+         SET customer_id = ?, is_guest = 0, guest_email = NULL, version = version + 1, updated_at = datetime('now')
+         WHERE id = ? AND customer_id IS NULL AND is_guest = 1`,
         [customerId, row.id]
       );
       if (claimRes.changes === 0) continue;

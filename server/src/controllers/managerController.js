@@ -14,6 +14,8 @@ import * as paymentService from '../services/paymentService.js';
 import * as exportService from '../services/exportService.js';
 import * as workflowService from '../services/workflowService.js';
 import * as notificationService from '../services/notificationService.js';
+import { validatePasswordStrength } from '../utils/passwordPolicy.js';
+import { signUploadUrl } from '../utils/uploadUrls.js';
 import {
   AppError,
   asyncHandler,
@@ -27,6 +29,43 @@ import {
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const VALID_EMPLOYMENT_STATUSES = ['available', 'on_job', 'off_duty', 'inactive'];
 const VALID_REPORT_STATUSES = ['open', 'reviewed', 'resolved'];
+
+function signReportPhotoUrl(report) {
+  if (!report) return report;
+  return {
+    ...report,
+    photo_url: report.photo_url ? signUploadUrl(report.photo_url) : null
+  };
+}
+
+function buildSafeUserAuditSnapshot(user) {
+  if (!user) return null;
+  return {
+    id: user.id,
+    email: user.email,
+    role: user.role,
+    full_name: user.full_name,
+    phone: user.phone ?? null,
+    default_address: user.default_address ?? null,
+    default_postcode: user.default_postcode ?? null,
+    is_active: Boolean(user.is_active)
+  };
+}
+
+function buildSafeCleanerAuditSnapshot(cleaner) {
+  if (!cleaner) return null;
+  return {
+    ...buildSafeUserAuditSnapshot(cleaner),
+    employee_code: cleaner.employee_code ?? null,
+    bio: cleaner.bio ?? '',
+    skills: Array.isArray(cleaner.skills) ? cleaner.skills : [],
+    coverage_postcodes: Array.isArray(cleaner.coverage_postcodes)
+      ? cleaner.coverage_postcodes
+      : [],
+    hourly_rate_pence: cleaner.hourly_rate_pence ?? null,
+    employment_status: cleaner.employment_status ?? null
+  };
+}
 
 function extractIdempotencyKey(req) {
   const primary = req.get('Idempotency-Key');
@@ -502,7 +541,7 @@ export const getBookingDetail = asyncHandler(async (req, res) => {
 
   const booking = bookingModel.toManagerBookingView(row);
   const events = bookingModel.listBookingEvents(bookingId);
-  const reports = jobReportModel.listReports({ bookingId });
+  const reports = jobReportModel.listReports({ bookingId }).map(signReportPhotoUrl);
   const refunds = paymentModel.listRefundsForBooking(bookingId);
   const assignments = assignmentModel.listAssignmentsForBooking(bookingId);
 
@@ -767,16 +806,12 @@ export const createCustomer = asyncHandler(async (req, res) => {
   if (!fullName || !String(fullName).trim()) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Full name is required.');
   }
-  if (
+  const hasProvidedPassword =
     providedPassword !== undefined &&
-    providedPassword !== '' &&
-    String(providedPassword).length < 6
-  ) {
-    throw new AppError(
-      400,
-      'VALIDATION_ERROR',
-      'Password must be at least 6 characters long.'
-    );
+    providedPassword !== null &&
+    String(providedPassword) !== '';
+  if (hasProvidedPassword) {
+    validatePasswordStrength(providedPassword, 'Password');
   }
 
   let normalizedPostcode = null;
@@ -800,22 +835,38 @@ export const createCustomer = asyncHandler(async (req, res) => {
     );
   }
 
-  const generatedTemp =
-    !providedPassword || !String(providedPassword).trim()
-      ? `Tmc${crypto.randomBytes(5).toString('hex')}!`
-      : null;
-  const plainPassword = generatedTemp || String(providedPassword);
+  const generatedTemp = !hasProvidedPassword
+    ? `Tmc${crypto.randomBytes(8).toString('hex')}!`
+    : null;
+  const plainPassword = generatedTemp || providedPassword;
   const passwordHash = await bcrypt.hash(plainPassword, 10);
 
-  const created = userModel.createUser({
-    email,
-    passwordHash,
-    role: 'customer',
-    fullName: String(fullName).trim(),
-    phone: phone ? String(phone).trim() : null,
-    defaultAddress: defaultAddress ? String(defaultAddress).trim() : null,
-    defaultPostcode: normalizedPostcode,
-    isActive: req.body?.is_active !== undefined ? Boolean(req.body.is_active) : true
+  const created = withTransaction(() => {
+    const user = userModel.createUser({
+      email,
+      passwordHash,
+      role: 'customer',
+      fullName: String(fullName).trim(),
+      phone: phone ? String(phone).trim() : null,
+      defaultAddress: defaultAddress ? String(defaultAddress).trim() : null,
+      defaultPostcode: normalizedPostcode,
+      isActive:
+        req.body?.is_active !== undefined ? Boolean(req.body.is_active) : true
+    });
+
+    auditModel.recordAuditLog({
+      actorUserId: req.user.id,
+      actorRole: 'manager',
+      action: 'manager.customer_created',
+      targetType: 'user',
+      targetId: user.id,
+      afterState: buildSafeUserAuditSnapshot(user),
+      metadata: {
+        generated_temporary_password: Boolean(generatedTemp)
+      }
+    });
+
+    return user;
   });
 
   const customer = getCustomerRowById(created.id);
@@ -893,16 +944,20 @@ export const updateCustomer = asyncHandler(async (req, res) => {
     }
   }
 
-  if (req.body?.password) {
-    if (String(req.body.password).length < 6) {
-      throw new AppError(
-        400,
-        'VALIDATION_ERROR',
-        'Password must be at least 6 characters long.'
-      );
-    }
-    updates.password_hash = await bcrypt.hash(String(req.body.password), 10);
+  let passwordChanged = false;
+  if (
+    req.body?.password !== undefined &&
+    req.body?.password !== null &&
+    req.body?.password !== ''
+  ) {
+    validatePasswordStrength(req.body.password, 'Password');
+    updates.password_hash = await bcrypt.hash(req.body.password, 10);
+    passwordChanged = true;
   }
+
+  const shouldRevokeSessions =
+    passwordChanged || updates.is_active === false;
+  const beforeState = buildSafeUserAuditSnapshot(existing);
 
   withTransaction(() => {
     userModel.updateUser(customerId, updates);
@@ -912,6 +967,23 @@ export const updateCustomer = asyncHandler(async (req, res) => {
         [nextEmail, customerId]
       );
     }
+    if (shouldRevokeSessions) {
+      userModel.bumpTokenVersion(customerId);
+    }
+    const updatedUser = userModel.findById(customerId);
+    auditModel.recordAuditLog({
+      actorUserId: req.user.id,
+      actorRole: 'manager',
+      action: 'manager.customer_updated',
+      targetType: 'user',
+      targetId: customerId,
+      beforeState,
+      afterState: buildSafeUserAuditSnapshot(updatedUser),
+      metadata: {
+        password_changed: passwordChanged,
+        sessions_revoked: shouldRevokeSessions
+      }
+    });
   });
 
   res.json({
@@ -970,16 +1042,12 @@ export const createCleaner = asyncHandler(async (req, res) => {
   if (!fullName || !String(fullName).trim()) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Cleaner full name is required.');
   }
-  if (
+  const hasProvidedPassword =
     providedPassword !== undefined &&
-    providedPassword !== '' &&
-    String(providedPassword).length < 6
-  ) {
-    throw new AppError(
-      400,
-      'VALIDATION_ERROR',
-      'Password must be at least 6 characters long.'
-    );
+    providedPassword !== null &&
+    String(providedPassword) !== '';
+  if (hasProvidedPassword) {
+    validatePasswordStrength(providedPassword, 'Password');
   }
 
   let normalizedPostcode = null;
@@ -1065,12 +1133,11 @@ export const createCleaner = asyncHandler(async (req, res) => {
 
   const bio = req.body?.bio ? String(req.body.bio).trim() : '';
 
-  const generatedTemp =
-    !providedPassword || !String(providedPassword).trim()
-      ? `Tmc${crypto.randomBytes(5).toString('hex')}!`
-      : null;
+  const generatedTemp = !hasProvidedPassword
+    ? `Tmc${crypto.randomBytes(8).toString('hex')}!`
+    : null;
   const passwordHash = await bcrypt.hash(
-    generatedTemp || String(providedPassword),
+    generatedTemp || providedPassword,
     10
   );
 
@@ -1110,6 +1177,21 @@ export const createCleaner = asyncHandler(async (req, res) => {
     });
 
     availabilityModel.replaceWeeklyAvailability(result.id, slotsToSave);
+
+    const createdCleaner = userModel.findCleanerWithProfile(result.id);
+    auditModel.recordAuditLog({
+      actorUserId: req.user.id,
+      actorRole: 'manager',
+      action: 'manager.cleaner_created',
+      targetType: 'cleaner',
+      targetId: result.id,
+      afterState: buildSafeCleanerAuditSnapshot(createdCleaner),
+      metadata: {
+        employee_code: employeeCode,
+        generated_temporary_password: Boolean(generatedTemp)
+      }
+    });
+
     return result;
   });
 
@@ -1169,15 +1251,15 @@ export const updateCleaner = asyncHandler(async (req, res) => {
     userUpdates.is_active = Boolean(rawActive);
   }
 
-  if (req.body?.password) {
-    if (String(req.body.password).length < 6) {
-      throw new AppError(
-        400,
-        'VALIDATION_ERROR',
-        'Password must be at least 6 characters long.'
-      );
-    }
-    userUpdates.password_hash = await bcrypt.hash(String(req.body.password), 10);
+  let passwordChanged = false;
+  if (
+    req.body?.password !== undefined &&
+    req.body?.password !== null &&
+    req.body?.password !== ''
+  ) {
+    validatePasswordStrength(req.body.password, 'Password');
+    userUpdates.password_hash = await bcrypt.hash(req.body.password, 10);
+    passwordChanged = true;
   }
 
   let nextEmail = null;
@@ -1269,6 +1351,10 @@ export const updateCleaner = asyncHandler(async (req, res) => {
     profileUpdates.employment_status = status;
   }
 
+  const shouldRevokeSessions =
+    passwordChanged || userUpdates.is_active === false;
+  const beforeState = buildSafeCleanerAuditSnapshot(existing);
+
   withTransaction(() => {
     userModel.updateUser(cleanerId, userUpdates);
     userModel.updateCleanerProfile(cleanerId, profileUpdates);
@@ -1284,6 +1370,23 @@ export const updateCleaner = asyncHandler(async (req, res) => {
         [nextEmployeeCode, cleanerId]
       );
     }
+    if (shouldRevokeSessions) {
+      userModel.bumpTokenVersion(cleanerId);
+    }
+    const updatedCleaner = userModel.findCleanerWithProfile(cleanerId);
+    auditModel.recordAuditLog({
+      actorUserId: req.user.id,
+      actorRole: 'manager',
+      action: 'manager.cleaner_updated',
+      targetType: 'cleaner',
+      targetId: cleanerId,
+      beforeState,
+      afterState: buildSafeCleanerAuditSnapshot(updatedCleaner),
+      metadata: {
+        password_changed: passwordChanged,
+        sessions_revoked: shouldRevokeSessions
+      }
+    });
   });
 
   res.json({
@@ -1439,10 +1542,7 @@ export const updateCleanerAvailability = asyncHandler(async (req, res) => {
       );
     }
 
-    const beforeSlots =
-      conflicts.length > 0 && force
-        ? availabilityModel.listAvailabilityForCleaner(cleanerId)
-        : null;
+    const beforeSlots = availabilityModel.listAvailabilityForCleaner(cleanerId);
 
     if (action === 'add_override') {
       availabilityModel.addAvailabilitySlot({
@@ -1480,6 +1580,23 @@ export const updateCleanerAvailability = asyncHandler(async (req, res) => {
         }
       });
     }
+
+    auditModel.recordAuditLog({
+      actorUserId: req.user.id,
+      actorRole: 'manager',
+      action: 'manager.cleaner_availability_updated',
+      targetType: 'cleaner',
+      targetId: cleanerId,
+      beforeState: beforeSlots,
+      afterState: afterSlots,
+      reason: overrideReason ? String(overrideReason).trim() : null,
+      metadata: {
+        cleaner_id: cleanerId,
+        change_action: action || 'replace_weekly',
+        force: Boolean(force),
+        conflict_count: conflicts.length
+      }
+    });
 
     return afterSlots;
   });
@@ -1554,7 +1671,22 @@ export const updateService = asyncHandler(async (req, res) => {
     fields.base_duration_mins = val;
   }
 
-  const service = serviceModel.updateService(serviceId, fields);
+  const service = withTransaction(() => {
+    const updated = serviceModel.updateService(serviceId, fields);
+    auditModel.recordAuditLog({
+      actorUserId: req.user.id,
+      actorRole: 'manager',
+      action: 'manager.service_updated',
+      targetType: 'service',
+      targetId: serviceId,
+      beforeState: existing,
+      afterState: updated,
+      metadata: {
+        updated_fields: Object.keys(fields)
+      }
+    });
+    return updated;
+  });
   res.json({ service });
 });
 
@@ -1601,7 +1733,22 @@ export const updateAddon = asyncHandler(async (req, res) => {
     fields.extra_duration_mins = val;
   }
 
-  const addon = serviceModel.updateAddon(addonId, fields);
+  const addon = withTransaction(() => {
+    const updated = serviceModel.updateAddon(addonId, fields);
+    auditModel.recordAuditLog({
+      actorUserId: req.user.id,
+      actorRole: 'manager',
+      action: 'manager.addon_updated',
+      targetType: 'addon',
+      targetId: addonId,
+      beforeState: existing,
+      afterState: updated,
+      metadata: {
+        updated_fields: Object.keys(fields)
+      }
+    });
+    return updated;
+  });
   res.json({ addon });
 });
 
@@ -1655,7 +1802,7 @@ export const updateSettings = asyncHandler(async (req, res) => {
     merged.company_name = name;
   }
 
-  withTransaction(() => {
+  const updatedSettings = withTransaction(() => {
     const editableKeys = [
       'company_name',
       'free_cancel_hours',
@@ -1669,9 +1816,23 @@ export const updateSettings = asyncHandler(async (req, res) => {
         serviceModel.upsertSetting(key, merged[key]);
       }
     }
+    const afterSettings = serviceModel.getSettings();
+    auditModel.recordAuditLog({
+      actorUserId: req.user.id,
+      actorRole: 'manager',
+      action: 'manager.settings_updated',
+      targetType: 'settings',
+      targetId: 'global',
+      beforeState: current,
+      afterState: afterSettings,
+      metadata: {
+        updated_keys: Object.keys(payload)
+      }
+    });
+    return afterSettings;
   });
 
-  res.json({ settings: serviceModel.getSettings() });
+  res.json({ settings: updatedSettings });
 });
 
 export const getFinancials = asyncHandler(async (req, res) => {
@@ -1903,18 +2064,20 @@ export const refundPaymentById = asyncHandler(async (req, res) => {
 });
 
 export const listReports = asyncHandler(async (req, res) => {
-  const reports = jobReportModel.listReports({
-    reportType:
-      req.query?.reportType ?? req.query?.report_type ?? undefined,
-    severity: req.query?.severity ?? undefined,
-    status: req.query?.status ?? undefined,
-    cleanerId: req.query?.cleanerId
-      ? parseId(req.query.cleanerId, 'Cleaner')
-      : undefined,
-    bookingId: req.query?.bookingId
-      ? parseId(req.query.bookingId, 'Booking')
-      : undefined
-  });
+  const reports = jobReportModel
+    .listReports({
+      reportType:
+        req.query?.reportType ?? req.query?.report_type ?? undefined,
+      severity: req.query?.severity ?? undefined,
+      status: req.query?.status ?? undefined,
+      cleanerId: req.query?.cleanerId
+        ? parseId(req.query.cleanerId, 'Cleaner')
+        : undefined,
+      bookingId: req.query?.bookingId
+        ? parseId(req.query.bookingId, 'Booking')
+        : undefined
+    })
+    .map(signReportPhotoUrl);
 
   res.json({ reports });
 });
@@ -1950,18 +2113,53 @@ export const updateReportStatus = asyncHandler(async (req, res) => {
         new_status: status
       }
     });
+    auditModel.recordAuditLog({
+      actorUserId: req.user.id,
+      actorRole: 'manager',
+      action: 'manager.report_status_updated',
+      targetType: 'job_report',
+      targetId: reportId,
+      beforeState: {
+        id: existing.id,
+        booking_id: existing.booking_id,
+        status: existing.status
+      },
+      afterState: {
+        id: updated.id,
+        booking_id: updated.booking_id,
+        status: updated.status
+      },
+      metadata: {
+        booking_id: existing.booking_id,
+        report_type: existing.report_type
+      }
+    });
     return updated;
   });
 
-  res.json({ report });
+  res.json({ report: signReportPhotoUrl(report) });
 });
 
 export const exportBookings = asyncHandler(async (req, res) => {
   const format = req.query?.format || 'xlsx';
   const { bookings } = buildFilteredBookingsResult(req.query);
-  const { buffer, contentType, filename } = exportService.buildBookingsExport({
-    bookings,
-    format
+  const { buffer, contentType, filename } =
+    await exportService.buildBookingsExport({
+      bookings,
+      format
+    });
+
+  auditModel.recordAuditLog({
+    actorUserId: req.user.id,
+    actorRole: 'manager',
+    action: 'export.bookings',
+    targetType: 'export',
+    targetId: 'bookings',
+    metadata: {
+      format: String(format).trim().toLowerCase(),
+      row_count: bookings.length,
+      filename
+    }
   });
 
   res.setHeader('Content-Type', contentType);
@@ -1977,10 +2175,24 @@ export const exportFinancials = asyncHandler(async (req, res) => {
     dateTo: req.query?.dateTo,
     search: req.query?.search
   });
-  const { buffer, contentType, filename } = exportService.buildFinancialsExport({
-    payments,
-    summary,
-    format
+  const { buffer, contentType, filename } =
+    await exportService.buildFinancialsExport({
+      payments,
+      summary,
+      format
+    });
+
+  auditModel.recordAuditLog({
+    actorUserId: req.user.id,
+    actorRole: 'manager',
+    action: 'export.financials',
+    targetType: 'export',
+    targetId: 'financials',
+    metadata: {
+      format: String(format).trim().toLowerCase(),
+      row_count: payments.length,
+      filename
+    }
   });
 
   res.setHeader('Content-Type', contentType);

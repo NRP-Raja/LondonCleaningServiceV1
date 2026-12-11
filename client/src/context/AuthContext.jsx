@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { api } from '../api/client.js';
+import { api, onUnauthorized } from '../api/client.js';
 
 const AuthContext = createContext(null);
 
@@ -23,6 +23,12 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     refreshUser();
   }, [refreshUser]);
+
+  useEffect(() => {
+    return onUnauthorized(() => {
+      setUser(null);
+    });
+  }, []);
 
   const login = useCallback(async (email, password) => {
     const data = await api.post('/api/auth/login', { email, password });

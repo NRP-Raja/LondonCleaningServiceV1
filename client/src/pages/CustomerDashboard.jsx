@@ -120,7 +120,6 @@ export default function CustomerDashboard() {
   // Claim Guest Booking Modal
   const [showClaimModal, setShowClaimModal] = useState(false);
   const [claimRef, setClaimRef] = useState('');
-  const [claimEmail, setClaimEmail] = useState('');
   const [claimError, setClaimError] = useState('');
   const [claiming, setClaiming] = useState(false);
 
@@ -260,21 +259,25 @@ export default function CustomerDashboard() {
   async function handleClaimGuest(e) {
     e.preventDefault();
     setClaimError('');
+    const cleanRef = claimRef.trim();
+    if (!cleanRef) {
+      setClaimError('Please enter your guest booking reference code.');
+      return;
+    }
     setClaiming(true);
     try {
       const res = await api.post('/api/auth/claim-guest', {
-        reference_code: claimRef.trim(),
-        email: claimEmail.trim() || user?.email
+        reference_code: cleanRef,
+        email: user?.email
       });
       if (!res?.claimedCount) {
         setClaimError(
-          'No unclaimed guest booking matched that reference code and email.'
+          'No unclaimed guest booking matched that reference code for your account email.'
         );
         return;
       }
       setShowClaimModal(false);
       setClaimRef('');
-      setClaimEmail('');
       setBanner(
         `Linked ${res.claimedCount} guest booking to your customer dashboard.`
       );
@@ -1031,8 +1034,10 @@ export default function CustomerDashboard() {
                 )}
 
                 <p className="text-sage" style={{ fontSize: '0.9rem' }}>
-                  Link an existing guest booking (e.g. <strong>TMC-2026-1008</strong>)
-                  directly to your customer account.
+                  Enter the reference code of a guest booking (e.g.{' '}
+                  <strong>TMC-2026-1008</strong>) created with{' '}
+                  <strong>{user?.email}</strong> to link it to your customer
+                  account.
                 </p>
 
                 <div className="field">
@@ -1052,17 +1057,19 @@ export default function CustomerDashboard() {
 
                 <div className="field">
                   <label className="label" htmlFor="claim-modal-email">
-                    Guest Booking Email
+                    Account Email (Must Match Guest Booking)
                   </label>
                   <input
                     id="claim-modal-email"
                     type="email"
                     className="input"
-                    placeholder={user?.email || 'guest@example.co.uk'}
-                    value={claimEmail}
-                    onChange={(e) => setClaimEmail(e.target.value)}
-                    required
+                    value={user?.email || ''}
+                    readOnly
+                    aria-readonly="true"
                   />
+                  <span className="text-muted" style={{ fontSize: '0.78rem' }}>
+                    Only guest bookings placed with your registered email address can be claimed.
+                  </span>
                 </div>
               </div>
               <div className="modal-footer">
@@ -1077,7 +1084,7 @@ export default function CustomerDashboard() {
                   id="claim-modal-submit"
                   type="submit"
                   className="btn btn-primary"
-                  disabled={claiming}
+                  disabled={claiming || !claimRef.trim()}
                 >
                   {claiming ? 'Linking...' : 'Claim Booking'}
                 </button>

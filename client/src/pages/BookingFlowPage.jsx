@@ -468,9 +468,10 @@ export default function BookingFlowPage() {
   if (receipt?.booking) {
     const confirmed = receipt.booking;
     const isLoggedCustomer = Boolean(user && user.role === 'customer');
-    const guestManageUrl = `/guest-lookup?ref=${encodeURIComponent(
-      confirmed.reference_code
-    )}&email=${encodeURIComponent(confirmed.guest_email || guestEmail.trim())}`;
+    const guestLookupState = {
+      referenceCode: confirmed.reference_code,
+      email: confirmed.guest_email || guestEmail.trim()
+    };
 
     return (
       <div className="page-shell" id="booking-receipt-view">
@@ -579,16 +580,16 @@ export default function BookingFlowPage() {
                   <div className="cluster">
                     <Link
                       id="receipt-guest-lookup-link"
-                      to={guestManageUrl}
+                      to="/guest-lookup"
+                      state={guestLookupState}
                       className="btn btn-primary btn-lg"
                     >
                       <span>Manage Guest Booking</span>
                       <ArrowRight size={17} />
                     </Link>
                     <Link
-                      to={`/login?mode=register&ref=${encodeURIComponent(
-                        confirmed.reference_code
-                      )}`}
+                      to="/login?mode=register"
+                      state={guestLookupState}
                       className="btn btn-secondary"
                     >
                       <span>Create Account &amp; Save</span>

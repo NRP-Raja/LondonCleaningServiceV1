@@ -1,7 +1,7 @@
 process.env.DB_PATH = ':memory:';
 
 import request from 'supertest';
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { closeDb, initDb, queryGet } from '../src/config/db.js';
 import { runSeed } from '../src/db/seed.js';
@@ -33,6 +33,30 @@ function binaryParser(res, callback) {
   const chunks = [];
   res.on('data', (chunk) => chunks.push(chunk));
   res.on('end', () => callback(null, Buffer.concat(chunks)));
+}
+
+async function loadExcelWorkbook(buffer) {
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(buffer);
+  return workbook;
+}
+
+function sheetToObjects(worksheet) {
+  const headers = [];
+  const rows = [];
+  worksheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
+    const values = row.values.slice(1);
+    if (rowNumber === 1) {
+      values.forEach((h) => headers.push(String(h ?? '')));
+      return;
+    }
+    const obj = {};
+    headers.forEach((header, idx) => {
+      obj[header] = values[idx] !== undefined ? values[idx] : '';
+    });
+    rows.push(obj);
+  });
+  return { headers, rows };
 }
 
 describe('Policies, Payments, Refunds, Guest Claiming & Exports', () => {
@@ -349,13 +373,39 @@ describe('Policies, Payments, Refunds, Guest Claiming & Exports', () => {
       'spreadsheetml.sheet'
     );
     expect(bookingsXlsxRes.headers['content-disposition']).toContain('.xlsx');
-    const bookingsWb = XLSX.read(bookingsXlsxRes.body, { type: 'buffer' });
-    expect(bookingsWb.SheetNames).toContain('Bookings');
-    const bookingsRows = XLSX.utils.sheet_to_json(bookingsWb.Sheets.Bookings);
+    const bookingsWb = await loadExcelWorkbook(bookingsXlsxRes.body);
+    const bookingsSheetNames = bookingsWb.worksheets.map((ws) => ws.name);
+    expect(bookingsSheetNames).toContain('Bookings');
+    const { headers: bookingsHeaders, rows: bookingsRows } = sheetToObjects(
+      bookingsWb.getWorksheet('Bookings')
+    );
+    expect(bookingsHeaders).toEqual([
+      'Reference',
+      'Date',
+      'Time',
+      'Status',
+      'Service',
+      'Customer',
+      'Email',
+      'Postcode',
+      'Address',
+      'Cleaner',
+      'Subtotal (£)',
+      'VAT (£)',
+      'Total (£)',
+      'Payment Status',
+      'Refunded (£)'
+    ]);
     expect(bookingsRows.length).toBeGreaterThanOrEqual(8);
-    expect(
-      bookingsRows.some((r) => r.Reference === 'TMC-2026-1001')
-    ).toBe(true);
+    const seededBookingRow = bookingsRows.find(
+      (r) => r.Reference === 'TMC-2026-1001'
+    );
+    expect(seededBookingRow).toBeTruthy();
+    expect(typeof seededBookingRow['Subtotal (£)']).toBe('number');
+    expect(typeof seededBookingRow['VAT (£)']).toBe('number');
+    expect(typeof seededBookingRow['Total (£)']).toBe('number');
+    expect(typeof seededBookingRow['Refunded (£)']).toBe('number');
+    expect(seededBookingRow['Total (£)']).toBeGreaterThan(0);
 
     // Financials CSV
     const finCsvRes = await request(app)
@@ -376,15 +426,55 @@ describe('Policies, Payments, Refunds, Guest Claiming & Exports', () => {
     expect(finXlsxRes.headers['content-type']).toContain(
       'spreadsheetml.sheet'
     );
-    const finWb = XLSX.read(finXlsxRes.body, { type: 'buffer' });
-    expect(finWb.SheetNames).toContain('Financials');
-    expect(finWb.SheetNames).toContain('Summary');
-    const finRows = XLSX.utils.sheet_to_json(finWb.Sheets.Financials);
+    const finWb = await loadExcelWorkbook(finXlsxRes.body);
+    const finSheetNames = finWb.worksheets.map((ws) => ws.name);
+    expect(finSheetNames).toContain('Financials');
+    expect(finSheetNames).toContain('Summary');
+    const { headers: finHeaders, rows: finRows } = sheetToObjects(
+      finWb.getWorksheet('Financials')
+    );
+    expect(finHeaders).toEqual([
+      'Payment ID',
+      'Booking Ref',
+      'Customer',
+      'Service',
+      'Amount (£)',
+      'Refunded (£)',
+      'Net (£)',
+      'Currency',
+      'Status',
+      'Card',
+      'Refund Reason',
+      'Created At'
+    ]);
     expect(finRows.length).toBeGreaterThanOrEqual(8);
-    const summaryRows = XLSX.utils.sheet_to_json(finWb.Sheets.Summary);
-    expect(
-      summaryRows.some((r) => r.Metric === 'Net Revenue (£)')
-    ).toBe(true);
+    const seededFinRow = finRows.find(
+      (r) => r['Booking Ref'] === 'TMC-2026-1001'
+    );
+    expect(seededFinRow).toBeTruthy();
+    expect(typeof seededFinRow['Amount (£)']).toBe('number');
+    expect(typeof seededFinRow['Refunded (£)']).toBe('number');
+    expect(typeof seededFinRow['Net (£)']).toBe('number');
+    expect(seededFinRow['Amount (£)']).toBeGreaterThan(0);
+
+    const { headers: summaryHeaders, rows: summaryRows } = sheetToObjects(
+      finWb.getWorksheet('Summary')
+    );
+    expect(summaryHeaders).toEqual(['Metric', 'Value']);
+    const grossRow = summaryRows.find(
+      (r) => r.Metric === 'Gross Revenue (£)'
+    );
+    const refundedRow = summaryRows.find(
+      (r) => r.Metric === 'Total Refunded (£)'
+    );
+    const netRow = summaryRows.find((r) => r.Metric === 'Net Revenue (£)');
+    expect(grossRow).toBeTruthy();
+    expect(refundedRow).toBeTruthy();
+    expect(netRow).toBeTruthy();
+    expect(typeof grossRow.Value).toBe('number');
+    expect(typeof refundedRow.Value).toBe('number');
+    expect(typeof netRow.Value).toBe('number');
+    expect(netRow.Value).toBeCloseTo(grossRow.Value - refundedRow.Value, 2);
   });
 
   it('treats manager-submitted public booking as guest booking and supports manual partial refund', async () => {

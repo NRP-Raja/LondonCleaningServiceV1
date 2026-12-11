@@ -1,13 +1,21 @@
 import { Router } from 'express';
 import * as publicBookingController from '../controllers/publicBookingController.js';
 import { optionalAuth } from '../middleware/auth.js';
-import { guestLookupRateLimiter } from '../middleware/rateLimit.js';
+import {
+  bookingCreateRateLimiter,
+  guestLookupRateLimiter
+} from '../middleware/rateLimit.js';
 
 const router = Router();
 
 router.get('/catalog', publicBookingController.getCatalog);
 router.post('/quote', publicBookingController.computeQuote);
-router.post('/bookings', optionalAuth, publicBookingController.createPublicBooking);
+router.post(
+  '/bookings',
+  bookingCreateRateLimiter,
+  optionalAuth,
+  publicBookingController.createPublicBooking
+);
 router.post('/guest-lookup', guestLookupRateLimiter, publicBookingController.guestLookup);
 router.post(
   '/guest-bookings/:reference/cancel',
