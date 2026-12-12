@@ -16,6 +16,7 @@ import * as workflowService from '../services/workflowService.js';
 import * as notificationService from '../services/notificationService.js';
 import { validatePasswordStrength } from '../utils/passwordPolicy.js';
 import { signUploadUrl } from '../utils/uploadUrls.js';
+import { formatLondonDate, parseLondonDateTime } from '../utils/londonTime.js';
 import {
   AppError,
   asyncHandler,
@@ -84,11 +85,7 @@ function parseId(raw, label = 'Resource') {
 }
 
 function getTodayIsoDate() {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+  return formatLondonDate();
 }
 
 function formatUtcDate(date) {
@@ -626,6 +623,41 @@ export const assignCleanerToBooking = asyncHandler(async (req, res) => {
   });
 });
 
+export const overrideBookingStatus = asyncHandler(async (req, res) => {
+  const bookingId = parseId(req.params.id, 'Booking');
+  const nextStatus = String(
+    req.body?.status ?? req.body?.nextStatus ?? ''
+  ).trim();
+  const reason =
+    req.body?.reason ??
+    req.body?.override_reason ??
+    req.body?.overrideReason ??
+    '';
+  const expectedVersion =
+    req.body?.expected_version ?? req.body?.expectedVersion;
+
+  if (!['on_the_way', 'in_progress', 'completed'].includes(nextStatus)) {
+    throw new AppError(
+      400,
+      'INVALID_STATUS',
+      'Status must be one of: on_the_way, in_progress, completed.'
+    );
+  }
+
+  const updated = workflowService.advanceJobStatus({
+    bookingId,
+    nextStatus,
+    actorUser: req.user,
+    managerOverride: true,
+    overrideReason: reason,
+    expectedVersion
+  });
+
+  res.json({
+    booking: bookingModel.toManagerBookingView(updated)
+  });
+});
+
 export const cancelBooking = asyncHandler(async (req, res) => {
   const bookingId = parseId(req.params.id, 'Booking');
   const idempotencyKey = idempotencyModel.normalizeIdempotencyKey(
@@ -687,28 +719,17 @@ export const rescheduleBooking = asyncHandler(async (req, res) => {
   const expectedVersion =
     req.body?.expected_version ?? req.body?.expectedVersion;
 
-  if (!isValidDateString(scheduledDate)) {
-    throw new AppError(
-      400,
-      'INVALID_DATE',
-      'Scheduled date must be a valid YYYY-MM-DD date.'
-    );
-  }
-  if (!isValidTimeString(scheduledTime)) {
-    throw new AppError(
-      400,
-      'INVALID_TIME',
-      'Scheduled time must be in HH:MM 24-hour format.'
-    );
-  }
+  const cleanScheduledDate = String(scheduledDate || '').trim();
+  const cleanScheduledTime = String(scheduledTime || '').trim();
+  parseLondonDateTime(cleanScheduledDate, cleanScheduledTime);
 
   const { booking: updated, unassignedCleanerId } =
     workflowService.rescheduleBooking({
       bookingId,
       actorRole: 'manager',
       actorUser: req.user,
-      scheduledDate,
-      scheduledTime,
+      scheduledDate: cleanScheduledDate,
+      scheduledTime: cleanScheduledTime,
       reason,
       force,
       unassignOnConflict,
@@ -1152,8 +1173,78 @@ export const createCleaner = asyncHandler(async (req, res) => {
     is_available: 1,
     notes: 'Standard London shift'
   }));
-  const slotsToSave =
-    Array.isArray(rawSlots) && rawSlots.length > 0 ? rawSlots : defaultSlots;
+
+  let slotsToSave = defaultSlots;
+  if (rawSlots !== undefined && rawSlots !== null) {
+    if (!Array.isArray(rawSlots)) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        'availabilitySlots must be an array of weekly slot objects.'
+      );
+    }
+    if (rawSlots.length > 0) {
+      slotsToSave = rawSlots.map((slot, index) => {
+        if (!slot || typeof slot !== 'object' || Array.isArray(slot)) {
+          throw new AppError(
+            400,
+            'VALIDATION_ERROR',
+            `Availability slot #${index + 1} must be an object.`
+          );
+        }
+        const rawDay = slot.day_of_week ?? slot.dayOfWeek;
+        const dayOfWeek =
+          rawDay === undefined ||
+          rawDay === null ||
+          rawDay === '' ||
+          typeof rawDay === 'boolean'
+            ? Number.NaN
+            : Number(rawDay);
+        if (!Number.isInteger(dayOfWeek) || dayOfWeek < 0 || dayOfWeek > 6) {
+          throw new AppError(
+            400,
+            'VALIDATION_ERROR',
+            `Invalid day_of_week in availability slot #${index + 1} (must be integer 0-6).`
+          );
+        }
+        const startTime = String(
+          slot.start_time ?? slot.startTime ?? ''
+        ).trim();
+        const endTime = String(slot.end_time ?? slot.endTime ?? '').trim();
+        if (!isValidTimeString(startTime) || !isValidTimeString(endTime)) {
+          throw new AppError(
+            400,
+            'VALIDATION_ERROR',
+            `Availability slot #${index + 1} requires valid HH:MM start_time and end_time.`
+          );
+        }
+        if (
+          availabilityModel.timeToMinutes(startTime) >=
+          availabilityModel.timeToMinutes(endTime)
+        ) {
+          throw new AppError(
+            400,
+            'VALIDATION_ERROR',
+            `Availability slot #${index + 1} start_time must be earlier than end_time.`
+          );
+        }
+        const isAvailable =
+          slot.is_available !== undefined
+            ? Boolean(slot.is_available)
+            : slot.isAvailable !== undefined
+              ? Boolean(slot.isAvailable)
+              : true;
+
+        return {
+          day_of_week: dayOfWeek,
+          start_time: startTime,
+          end_time: endTime,
+          is_available: isAvailable ? 1 : 0,
+          notes: slot.notes ? String(slot.notes).trim() : null
+        };
+      });
+    }
+  }
 
   const created = withTransaction(() => {
     const result = userModel.createCleanerWithProfile({
@@ -1769,17 +1860,28 @@ export const updateSettings = asyncHandler(async (req, res) => {
     partial_cancel_hours: { min: 0, max: 720 },
     partial_refund_percent: { min: 0, max: 100 },
     min_reschedule_hours: { min: 0, max: 720 },
-    vat_rate_percent: { min: 0, max: 100 }
+    vat_rate_percent: { min: 0, max: 100 },
+    travel_buffer_mins: { min: 0, max: 180, integer: true },
+    on_the_way_lead_mins: { min: 0, max: 1440, integer: true },
+    in_progress_lead_mins: { min: 0, max: 240, integer: true },
+    min_complete_elapsed_mins: { min: 0, max: 240, integer: true }
   };
 
   for (const [key, bounds] of Object.entries(numericBounds)) {
     if (payload[key] !== undefined) {
-      const val = Number(payload[key]);
-      if (!Number.isFinite(val) || val < bounds.min || val > bounds.max) {
+      const val =
+        typeof payload[key] === 'boolean' ||
+        (typeof payload[key] === 'string' && payload[key].trim() === '')
+          ? Number.NaN
+          : Number(payload[key]);
+      const validNum = bounds.integer
+        ? Number.isInteger(val)
+        : Number.isFinite(val);
+      if (!validNum || val < bounds.min || val > bounds.max) {
         throw new AppError(
           400,
           'INVALID_SETTING',
-          `${key} must be a number between ${bounds.min} and ${bounds.max}.`
+          `${key} must be ${bounds.integer ? 'an integer' : 'a number'} between ${bounds.min} and ${bounds.max}.`
         );
       }
       merged[key] = String(val);
@@ -1809,7 +1911,11 @@ export const updateSettings = asyncHandler(async (req, res) => {
       'partial_cancel_hours',
       'partial_refund_percent',
       'min_reschedule_hours',
-      'vat_rate_percent'
+      'vat_rate_percent',
+      'travel_buffer_mins',
+      'on_the_way_lead_mins',
+      'in_progress_lead_mins',
+      'min_complete_elapsed_mins'
     ];
     for (const key of editableKeys) {
       if (merged[key] !== undefined) {

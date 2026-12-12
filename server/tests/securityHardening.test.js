@@ -224,6 +224,9 @@ describe('Phase 2 Security Hardening (SEC-1, SEC-2, SEC-4, SEC-6, SEC-7, SEC-8, 
       expect(job.customer_id).toBe(priyaAuth.user.id);
       expect(job.cleaner_id).toBe(ameliaAuth.user.id);
 
+      // Transition booking to in_progress so completion report satisfies COR-5 state guard
+      bookingModel.updateBooking(job.id, { status: 'in_progress' });
+
       // Upload a completion photo and an internal issue photo for TMC-2026-1002
       const completionRes = await request(app)
         .post(`/api/cleaner/jobs/${job.id}/reports`)
@@ -448,6 +451,7 @@ describe('Phase 2 Security Hardening (SEC-1, SEC-2, SEC-4, SEC-6, SEC-7, SEC-8, 
     it('strips PNG tEXt/eXIf metadata chunks and JPEG APP1 EXIF/COM segments on upload while preserving valid image headers', async () => {
       const ameliaAuth = await loginAs(app, 'amelia.clark@thamesmayfair.co.uk');
       const job = bookingModel.findBookingByReference('TMC-2026-1002');
+      bookingModel.updateBooking(job.id, { status: 'in_progress' });
 
       // 1. PNG with tEXt and eXIf chunks
       const pngWithMeta = buildPngWithMetadata();

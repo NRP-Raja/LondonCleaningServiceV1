@@ -12,6 +12,7 @@ router.get('/overview', managerController.getOverview);
 router.get('/bookings', managerController.listBookings);
 router.get('/bookings/:id', managerController.getBookingDetail);
 router.patch('/bookings/:id/assign', managerController.assignCleanerToBooking);
+router.post('/bookings/:id/status', managerController.overrideBookingStatus);
 router.post('/bookings/:id/cancel', managerController.cancelBooking);
 router.post('/bookings/:id/reschedule', managerController.rescheduleBooking);
 

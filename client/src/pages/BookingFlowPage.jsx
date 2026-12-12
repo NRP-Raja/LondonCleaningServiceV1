@@ -16,7 +16,15 @@ import {
   Sparkles,
   UserCheck
 } from 'lucide-react';
-import { api, createIdempotencyKey, formatDate, formatGBP } from '../api/client.js';
+import {
+  api,
+  createIdempotencyKey,
+  formatDate,
+  formatGBP,
+  getLondonDateDaysAhead,
+  getLondonNowTimestamp,
+  parseLondonDateTime
+} from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
 
 const UK_POSTCODE_REGEX = /^[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2}$/i;
@@ -29,13 +37,12 @@ function normalizeUkPostcode(raw) {
   return `${cleaned.slice(0, -3)} ${cleaned.slice(-3)}`;
 }
 
-function getDateDaysAhead(daysAhead = 2) {
-  const d = new Date();
-  d.setDate(d.getDate() + daysAhead);
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+function parseNonNegativeInt(raw, max) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return 0;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return 0;
+  return max !== undefined ? Math.min(max, parsed) : parsed;
 }
 
 function formatDuration(mins) {
@@ -91,14 +98,16 @@ export default function BookingFlowPage() {
   const [quoteLoading, setQuoteLoading] = useState(false);
 
   // Step 2 state
-  const minDate = useMemo(() => getDateDaysAhead(1), []);
+  const minDate = useMemo(() => getLondonDateDaysAhead(1), []);
   const [addressLine1, setAddressLine1] = useState('');
   const [addressLine2, setAddressLine2] = useState('');
   const [city, setCity] = useState('London');
   const [postcode, setPostcode] = useState(
     initialPostcodeParam ? normalizeUkPostcode(initialPostcodeParam) : ''
   );
-  const [scheduledDate, setScheduledDate] = useState(() => getDateDaysAhead(2));
+  const [scheduledDate, setScheduledDate] = useState(() =>
+    getLondonDateDaysAhead(2)
+  );
   const [scheduledTime, setScheduledTime] = useState('09:30');
   const [cleaningInstructions, setCleaningInstructions] = useState('');
 
@@ -180,9 +189,9 @@ export default function BookingFlowPage() {
       try {
         const res = await api.post('/api/public/quote', {
           serviceSlug,
-          bedrooms,
-          bathrooms,
-          squareFootage: Number(squareFootage || 0),
+          bedrooms: parseNonNegativeInt(bedrooms, 30),
+          bathrooms: parseNonNegativeInt(bathrooms, 30),
+          squareFootage: parseNonNegativeInt(squareFootage, 100000),
           addonSlugs: selectedAddonSlugs
         });
         if (!cancelled && res?.quote) {
@@ -239,6 +248,13 @@ export default function BookingFlowPage() {
       if (!activeService) {
         return 'Please choose a cleaning service.';
       }
+      if (
+        !Number.isInteger(Number(bedrooms)) ||
+        !Number.isInteger(Number(bathrooms)) ||
+        !Number.isInteger(Number(squareFootage))
+      ) {
+        return 'Bedrooms, bathrooms, and floor area must be whole numbers.';
+      }
       if (activeService.slug === 'office' && Number(squareFootage) < 200) {
         return 'Please enter office floor area (minimum 200 sq ft).';
       }
@@ -255,9 +271,15 @@ export default function BookingFlowPage() {
       if (!scheduledDate) {
         return 'Please select a preferred cleaning date.';
       }
-      const chosenDateTime = new Date(`${scheduledDate}T${scheduledTime}:00`);
-      if (Number.isNaN(chosenDateTime.getTime()) || chosenDateTime <= new Date()) {
-        return 'Please select an appointment date and time in the future.';
+      const chosenDateTime = parseLondonDateTime(scheduledDate, scheduledTime);
+      if (!chosenDateTime) {
+        return 'Please select a valid London appointment date and time.';
+      }
+      if (
+        scheduledDate < getLondonDateDaysAhead(1) ||
+        chosenDateTime.getTime() <= getLondonNowTimestamp()
+      ) {
+        return 'Please select an appointment date and time in the future (London time).';
       }
       return '';
     }
@@ -348,9 +370,9 @@ export default function BookingFlowPage() {
       const attemptSignature = JSON.stringify({
         serviceId: activeService.id,
         serviceSlug: activeService.slug,
-        bedrooms: Number(bedrooms),
-        bathrooms: Number(bathrooms),
-        squareFootage: Number(squareFootage || 0),
+        bedrooms: parseNonNegativeInt(bedrooms, 30),
+        bathrooms: parseNonNegativeInt(bathrooms, 30),
+        squareFootage: parseNonNegativeInt(squareFootage, 100000),
         addonSlugs: [...selectedAddonSlugs].sort(),
         addressLine1: addressLine1.trim(),
         addressLine2: addressLine2.trim(),
@@ -380,9 +402,9 @@ export default function BookingFlowPage() {
       const payload = {
         serviceId: activeService.id,
         serviceSlug: activeService.slug,
-        bedrooms: Number(bedrooms),
-        bathrooms: Number(bathrooms),
-        squareFootage: Number(squareFootage || 0),
+        bedrooms: parseNonNegativeInt(bedrooms, 30),
+        bathrooms: parseNonNegativeInt(bathrooms, 30),
+        squareFootage: parseNonNegativeInt(squareFootage, 100000),
         addonSlugs: selectedAddonSlugs,
         addressLine1: addressLine1.trim(),
         addressLine2: addressLine2.trim(),
@@ -522,7 +544,7 @@ export default function BookingFlowPage() {
                     <span className="booking-detail-label">Appointment</span>
                     <strong>{formatDate(confirmed.scheduled_date)}</strong>
                     <span className="text-sage">
-                      {confirmed.scheduled_time} ({formatDuration(confirmed.estimated_duration_mins)})
+                      {confirmed.scheduled_time} London time ({formatDuration(confirmed.estimated_duration_mins)})
                     </span>
                   </div>
 
@@ -731,13 +753,14 @@ export default function BookingFlowPage() {
                           <input
                             id="booking-sqft-input"
                             type="number"
+                            inputMode="numeric"
                             min={200}
                             max={25000}
-                            step={100}
+                            step="1"
                             className="input tabular-nums"
                             value={squareFootage}
                             onChange={(e) =>
-                              setSquareFootage(Math.max(0, Number(e.target.value)))
+                              setSquareFootage(parseNonNegativeInt(e.target.value, 25000))
                             }
                           />
                           <div className="qa-card-pills" style={{ marginTop: '0.35rem' }}>
@@ -868,14 +891,15 @@ export default function BookingFlowPage() {
                           <input
                             id="booking-sqft-input"
                             type="number"
+                            inputMode="numeric"
                             min={0}
                             max={20000}
-                            step={50}
+                            step="1"
                             className="input tabular-nums"
                             placeholder="0 (leave 0 for standard bedroom pricing)"
                             value={squareFootage}
                             onChange={(e) =>
-                              setSquareFootage(Math.max(0, Number(e.target.value)))
+                              setSquareFootage(parseNonNegativeInt(e.target.value, 20000))
                             }
                           />
                         </div>
@@ -993,7 +1017,7 @@ export default function BookingFlowPage() {
 
                     <div className="field">
                       <label className="label" htmlFor="booking-date">
-                        Preferred Date *
+                        Preferred Date (London time) *
                       </label>
                       <input
                         id="booking-date"
@@ -1008,7 +1032,7 @@ export default function BookingFlowPage() {
                   </div>
 
                   <div className="field">
-                    <span className="label">Preferred Arrival Slot *</span>
+                    <span className="label">Preferred Arrival Slot (Europe/London) *</span>
                     <div className="time-slots-grid" role="group" aria-label="Preferred arrival times">
                       {TIME_SLOTS.map((slot) => {
                         const selected = scheduledTime === slot;
@@ -1408,7 +1432,7 @@ export default function BookingFlowPage() {
                           <span className="cluster" style={{ gap: '0.35rem' }}>
                             <Calendar size={13} className="text-brass" />
                             <span>
-                              {formatDate(scheduledDate)} at {scheduledTime}
+                              {formatDate(scheduledDate)} at {scheduledTime} (London time)
                             </span>
                           </span>
                         )}

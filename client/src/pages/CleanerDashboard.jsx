@@ -25,6 +25,8 @@ import {
   api,
   formatDate,
   formatDateTime,
+  getLondonTodayIso,
+  getScheduledWindowStatus,
   resolveAssetUrl
 } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
@@ -47,12 +49,8 @@ const JOB_STEPS = [
   { key: 'completed', label: 'Completed' }
 ];
 
-function getTodayDateStr() {
-  const d = new Date();
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+function canSubmitCompletionReport(job) {
+  return Boolean(job && ['in_progress', 'completed'].includes(job.status));
 }
 
 function formatDuration(mins) {
@@ -125,7 +123,15 @@ export default function CleanerDashboard() {
   // Photo lightbox state
   const [lightboxPhoto, setLightboxPhoto] = useState(null);
 
-  const todayStr = getTodayDateStr();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const todayStr = useMemo(() => getLondonTodayIso(new Date(nowMs)), [nowMs]);
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setNowMs(Date.now());
+    }, 30000);
+    return () => clearInterval(interval);
+  }, []);
 
   const loadPortalData = useCallback(async ({ silent = false } = {}) => {
     if (silent) {
@@ -286,9 +292,16 @@ export default function CleanerDashboard() {
         text: `Job ${job.reference_code} ${labelMap[nextStatus] || 'updated'}.`
       });
     } catch (err) {
+      const message =
+        err?.message ||
+        (err?.code === 'JOB_NOT_ACKNOWLEDGED'
+          ? 'Please acknowledge this job before marking On the Way.'
+          : err?.code === 'SCHEDULE_WINDOW_BLOCKED'
+            ? 'This action is outside the permitted Europe/London schedule window.'
+            : 'Unable to update job status.');
       setBanner({
         type: 'error',
-        text: err.message || 'Unable to update job status.'
+        text: message
       });
     } finally {
       setBusyJobId(null);
@@ -296,11 +309,11 @@ export default function CleanerDashboard() {
   }
 
   function openReportModal(job, preferredType = null) {
+    const completionAllowed = canSubmitCompletionReport(job);
     const defaultType =
-      preferredType ||
-      (job.status === 'in_progress' || job.status === 'completed'
-        ? 'completion'
-        : 'issue');
+      preferredType === 'completion' && !completionAllowed
+        ? 'issue'
+        : preferredType || (completionAllowed ? 'completion' : 'issue');
 
     setReportModalJob(job);
     setReportType(defaultType);
@@ -363,6 +376,15 @@ export default function CleanerDashboard() {
     const cleanTitle = reportTitle.trim();
     if (!cleanTitle) {
       setReportError('Please enter a short summary title for this report.');
+      return;
+    }
+    if (
+      reportType === 'completion' &&
+      !canSubmitCompletionReport(reportModalJob)
+    ) {
+      setReportError(
+        'Completion reports are only available once cleaning is in progress or completed.'
+      );
       return;
     }
 
@@ -536,9 +558,35 @@ export default function CleanerDashboard() {
     const canGoOnWay = ['assigned', 'rescheduled'].includes(job.status);
     const canStart = job.status === 'on_the_way';
     const canComplete = job.status === 'in_progress';
-    const canReport = job.status !== 'cancelled';
+    const canReport = [
+      'assigned',
+      'rescheduled',
+      'on_the_way',
+      'in_progress',
+      'completed'
+    ].includes(job.status);
     const hideContact = job.status === 'completed' || job.status === 'cancelled';
     const stepIdx = getStepIndex(job.status);
+    const windowStatus = getScheduledWindowStatus(
+      job.scheduled_date,
+      job.scheduled_time,
+      Boolean(job.cleaner_acknowledged),
+      job.status,
+      { startedAt: job.started_at, now: new Date(nowMs) }
+    );
+    const activeWindowHint = canGoOnWay
+      ? windowStatus.onTheWay.allowed
+        ? ''
+        : windowStatus.onTheWay.reason
+      : canStart
+        ? windowStatus.inProgress.allowed
+          ? ''
+          : windowStatus.inProgress.reason
+        : canComplete
+          ? windowStatus.completed.allowed
+            ? ''
+            : windowStatus.completed.reason
+          : '';
 
     const addons = Array.isArray(job.addons) ? job.addons : [];
     const reports = Array.isArray(job.own_reports) ? job.own_reports : [];
@@ -607,7 +655,7 @@ export default function CleanerDashboard() {
             </span>
             <span className="cleaner-inline-meta tabular-nums">
               <Clock size={15} className="text-forest" aria-hidden="true" />
-              <span>{job.scheduled_time}</span>
+              <span>{job.scheduled_time} (London time)</span>
             </span>
             <span className="cleaner-inline-meta text-sage tabular-nums">
               <span>Est. {formatDuration(job.estimated_duration_mins)}</span>
@@ -738,7 +786,12 @@ export default function CleanerDashboard() {
                 className={`btn ${
                   canAcknowledge ? 'btn-brass' : 'btn-primary'
                 } cleaner-touch-btn`}
-                disabled={isBusy}
+                disabled={isBusy || !windowStatus.onTheWay.allowed}
+                title={
+                  windowStatus.onTheWay.allowed
+                    ? undefined
+                    : windowStatus.onTheWay.reason
+                }
                 onClick={() => handleAdvanceStatus(job, 'on_the_way')}
               >
                 <Truck size={16} aria-hidden="true" />
@@ -751,7 +804,12 @@ export default function CleanerDashboard() {
                 id={`start-cleaning-job-${job.id}`}
                 type="button"
                 className="btn btn-primary cleaner-touch-btn"
-                disabled={isBusy}
+                disabled={isBusy || !windowStatus.inProgress.allowed}
+                title={
+                  windowStatus.inProgress.allowed
+                    ? undefined
+                    : windowStatus.inProgress.reason
+                }
                 onClick={() => handleAdvanceStatus(job, 'in_progress')}
               >
                 <Sparkles size={16} aria-hidden="true" />
@@ -764,7 +822,12 @@ export default function CleanerDashboard() {
                 id={`complete-job-${job.id}`}
                 type="button"
                 className="btn btn-primary cleaner-touch-btn"
-                disabled={isBusy}
+                disabled={isBusy || !windowStatus.completed.allowed}
+                title={
+                  windowStatus.completed.allowed
+                    ? undefined
+                    : windowStatus.completed.reason
+                }
                 onClick={() => handleAdvanceStatus(job, 'completed')}
               >
                 <CheckCircle2 size={16} aria-hidden="true" />
@@ -785,6 +848,16 @@ export default function CleanerDashboard() {
               </button>
             )}
           </div>
+
+          {activeWindowHint && (
+            <p
+              id={`job-window-hint-${job.id}`}
+              className="text-muted"
+              style={{ fontSize: '0.78rem', margin: 0 }}
+            >
+              {activeWindowHint}
+            </p>
+          )}
 
           {reports.length > 0 && (
             <div
@@ -1452,10 +1525,17 @@ export default function CleanerDashboard() {
                     <button
                       id="report-type-completion"
                       type="button"
+                      disabled={!canSubmitCompletionReport(reportModalJob)}
+                      title={
+                        canSubmitCompletionReport(reportModalJob)
+                          ? 'Submit completion photo and notes'
+                          : 'Available once cleaning is in progress or completed'
+                      }
                       className={`cleaner-type-option ${
                         reportType === 'completion' ? 'active' : ''
                       }`}
                       onClick={() => {
+                        if (!canSubmitCompletionReport(reportModalJob)) return;
                         setReportType('completion');
                         setReportSeverity('low');
                       }}
@@ -1481,6 +1561,13 @@ export default function CleanerDashboard() {
                       <span>Report Property Issue</span>
                     </button>
                   </div>
+                  {!canSubmitCompletionReport(reportModalJob) && (
+                    <span className="text-muted" style={{ fontSize: '0.78rem' }}>
+                      Completion reports are available once cleaning is in
+                      progress or completed. Issue reporting remains open for
+                      active assigned jobs.
+                    </span>
+                  )}
                 </div>
 
                 <div className="form-grid">

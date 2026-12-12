@@ -23,6 +23,7 @@ import {
   formatDate,
   formatDateTime,
   formatGBP,
+  getLondonDateDaysAhead,
   resolveAssetUrl
 } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
@@ -46,15 +47,6 @@ function getStageIndex(booking) {
   }
   const idx = STEPPER_STAGES.findIndex((s) => s.key === booking.status);
   return idx >= 0 ? idx : 0;
-}
-
-function getDateDaysAhead(daysAhead = 2) {
-  const d = new Date();
-  d.setDate(d.getDate() + daysAhead);
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
 }
 
 function formatDuration(mins) {
@@ -106,7 +98,7 @@ export default function GuestLookupPage() {
 
   // Reschedule modal state
   const [showReschedule, setShowReschedule] = useState(false);
-  const [newDate, setNewDate] = useState(() => getDateDaysAhead(3));
+  const [newDate, setNewDate] = useState(() => getLondonDateDaysAhead(3));
   const [newTime, setNewTime] = useState('09:30');
   const [rescheduleReason, setRescheduleReason] = useState('');
   const [rescheduleError, setRescheduleError] = useState('');
@@ -178,7 +170,7 @@ export default function GuestLookupPage() {
   function openRescheduleModal() {
     setRescheduleError('');
     setRescheduleReason('');
-    setNewDate(booking?.scheduled_date || getDateDaysAhead(3));
+    setNewDate(booking?.scheduled_date || getLondonDateDaysAhead(3));
     setNewTime(
       TIME_SLOTS.includes(booking?.scheduled_time)
         ? booking.scheduled_time
@@ -206,7 +198,7 @@ export default function GuestLookupPage() {
       setBooking(data.booking);
       setShowReschedule(false);
       setActionBanner(
-        `Appointment rescheduled to ${formatDate(newDate)} at ${newTime}.`
+        `Appointment rescheduled to ${formatDate(newDate)} at ${newTime} (London time).`
       );
     } catch (err) {
       setRescheduleError(err.message || 'Unable to reschedule booking.');
@@ -318,7 +310,10 @@ export default function GuestLookupPage() {
     booking?.completion_reports || booking?.reports || [];
   const stageIdx = getStageIndex(booking);
   const canModifyStatus =
-    booking && !['completed', 'cancelled', 'in_progress'].includes(booking.status);
+    booking &&
+    !['completed', 'cancelled', 'on_the_way', 'in_progress'].includes(
+      booking.status
+    );
 
   return (
     <div className="page-shell" id="guest-lookup-page">
@@ -514,6 +509,16 @@ export default function GuestLookupPage() {
                     </div>
                   )}
 
+                  {booking.status === 'on_the_way' && (
+                    <div className="alert alert-info">
+                      <Clock size={17} style={{ flexShrink: 0, marginTop: 2 }} />
+                      <span>
+                        Your specialist is on the way. Self-service cancellation
+                        and rescheduling are closed once en route.
+                      </span>
+                    </div>
+                  )}
+
                   {canModifyStatus && !booking.reschedule_preview?.allowed && (
                     <div className="alert alert-info">
                       <Clock size={17} style={{ flexShrink: 0, marginTop: 2 }} />
@@ -539,7 +544,7 @@ export default function GuestLookupPage() {
                         {formatDate(booking.scheduled_date)}
                       </strong>
                       <span className="text-sage">
-                        {booking.scheduled_time} (
+                        {booking.scheduled_time} London time (
                         {formatDuration(booking.estimated_duration_mins)})
                       </span>
                     </div>
@@ -906,12 +911,12 @@ export default function GuestLookupPage() {
 
                 <div className="field">
                   <label className="label" htmlFor="guest-reschedule-date">
-                    New Date
+                    New Date (London time)
                   </label>
                   <input
                     id="guest-reschedule-date"
                     type="date"
-                    min={getDateDaysAhead(1)}
+                    min={getLondonDateDaysAhead(1)}
                     className="input"
                     value={newDate}
                     onChange={(e) => setNewDate(e.target.value)}
@@ -920,7 +925,7 @@ export default function GuestLookupPage() {
                 </div>
 
                 <div className="field">
-                  <span className="label">New Arrival Time</span>
+                  <span className="label">New Arrival Time (Europe/London)</span>
                   <div className="time-slots-grid">
                     {TIME_SLOTS.map((slot) => (
                       <button

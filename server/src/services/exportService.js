@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import { AppError } from '../middleware/validate.js';
+import { formatLondonDate } from '../utils/londonTime.js';
 
 const FORMULA_INJECTION_REGEX = /^[=+\-@\t\r]/;
 
@@ -101,7 +102,7 @@ async function buildFileResponse({
   format
 }) {
   const fmt = normalizeFormat(format);
-  const dateStamp = new Date().toISOString().slice(0, 10);
+  const dateStamp = formatLondonDate();
   const filename = `${filenameBase}-${dateStamp}.${fmt}`;
 
   if (fmt === 'csv') {

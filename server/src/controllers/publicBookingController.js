@@ -7,11 +7,10 @@ import * as policyService from '../services/policyService.js';
 import * as workflowService from '../services/workflowService.js';
 import { guestReferenceTracker } from '../middleware/rateLimit.js';
 import { signUploadUrl } from '../utils/uploadUrls.js';
+import { parseLondonDateTime } from '../utils/londonTime.js';
 import {
   AppError,
   asyncHandler,
-  isValidDateString,
-  isValidTimeString,
   isValidUkPostcode,
   normalizeUkPostcode
 } from '../middleware/validate.js';
@@ -146,18 +145,21 @@ export const computeQuote = asyncHandler(async (req, res) => {
   }
 
   const numericChecks = [
-    ['bedrooms', body.bedrooms],
-    ['bathrooms', body.bathrooms],
-    ['squareFootage', body.squareFootage ?? body.square_footage]
+    ['bedrooms', body.bedrooms, 0, 30],
+    ['bathrooms', body.bathrooms, 0, 30],
+    ['squareFootage', body.squareFootage ?? body.square_footage, 0, 100000]
   ];
-  for (const [field, val] of numericChecks) {
+  for (const [field, val, min, max] of numericChecks) {
     if (val !== undefined && val !== null && val !== '') {
-      const parsed = Number(val);
-      if (!Number.isFinite(parsed) || parsed < 0) {
+      const parsed =
+        typeof val === 'boolean' || (typeof val === 'string' && val.trim() === '')
+          ? Number.NaN
+          : Number(val);
+      if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
         throw new AppError(
           400,
           'VALIDATION_ERROR',
-          `Field "${field}" must be a non-negative number.`
+          `Field "${field}" must be an integer between ${min} and ${max}.`
         );
       }
     }
@@ -197,24 +199,10 @@ export const createPublicBooking = asyncHandler(async (req, res) => {
   const scheduledDate = String(
     body.scheduledDate ?? body.scheduled_date ?? ''
   ).trim();
-  if (!isValidDateString(scheduledDate)) {
-    throw new AppError(
-      400,
-      'VALIDATION_ERROR',
-      'Please provide a valid scheduled date (YYYY-MM-DD).'
-    );
-  }
-
   const scheduledTime = String(
     body.scheduledTime ?? body.scheduled_time ?? ''
   ).trim();
-  if (!isValidTimeString(scheduledTime)) {
-    throw new AppError(
-      400,
-      'VALIDATION_ERROR',
-      'Please provide a valid appointment time (HH:MM).'
-    );
-  }
+  parseLondonDateTime(scheduledDate, scheduledTime);
 
   const customerUser = req.user?.role === 'customer' ? req.user : null;
 
@@ -386,20 +374,7 @@ export const rescheduleGuestBooking = asyncHandler(async (req, res) => {
       'A valid email address is required to verify and reschedule a guest booking.'
     );
   }
-  if (!isValidDateString(scheduledDate)) {
-    throw new AppError(
-      400,
-      'VALIDATION_ERROR',
-      'Please provide a valid new date (YYYY-MM-DD).'
-    );
-  }
-  if (!isValidTimeString(scheduledTime)) {
-    throw new AppError(
-      400,
-      'VALIDATION_ERROR',
-      'Please provide a valid new appointment time (HH:MM).'
-    );
-  }
+  parseLondonDateTime(scheduledDate, scheduledTime);
 
   assertGuestReferenceNotLocked(referenceCode, res);
 

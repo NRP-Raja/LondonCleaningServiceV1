@@ -112,6 +112,9 @@ export function toCustomerBookingView(row) {
     refund_reason: row.refund_reason ?? null,
     refunded_at: row.refunded_at ?? null,
     cancellation_reason: row.cancellation_reason ?? null,
+    acknowledged_at: row.acknowledged_at ?? null,
+    on_the_way_at: row.on_the_way_at ?? null,
+    started_at: row.started_at ?? null,
     cancelled_at: row.cancelled_at ?? null,
     completed_at: row.completed_at ?? null,
     created_at: row.created_at,
@@ -173,6 +176,9 @@ export function toCleanerBookingView(row) {
     cleaning_instructions: redactSensitive
       ? ''
       : (row.cleaning_instructions ?? ''),
+    acknowledged_at: row.acknowledged_at ?? null,
+    on_the_way_at: row.on_the_way_at ?? null,
+    started_at: row.started_at ?? null,
     completed_at: row.completed_at ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at
@@ -198,6 +204,9 @@ export function toManagerBookingView(row) {
     reschedule_count: Number(row.reschedule_count ?? 0),
     is_guest: Boolean(row.is_guest),
     cleaner_acknowledged: Boolean(row.cleaner_acknowledged),
+    acknowledged_at: row.acknowledged_at ?? null,
+    on_the_way_at: row.on_the_way_at ?? null,
+    started_at: row.started_at ?? null,
     customer_name: row.registered_customer_name || row.guest_name || null,
     customer_email: row.registered_customer_email || row.guest_email || null,
     customer_phone: row.registered_customer_phone || row.guest_phone || null,
@@ -328,8 +337,8 @@ export function createBooking(data) {
       scheduled_date, scheduled_time, original_scheduled_date, original_scheduled_time,
       reschedule_count, estimated_duration_mins, cleaning_instructions,
       subtotal_pence, vat_pence, total_price_pence,
-      cancellation_reason, cancelled_at, completed_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      cancellation_reason, acknowledged_at, on_the_way_at, started_at, cancelled_at, completed_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       referenceCode,
       data.customerId ?? null,
@@ -360,6 +369,9 @@ export function createBooking(data) {
       data.vatPence ?? 0,
       data.totalPricePence ?? 0,
       data.cancellationReason ?? null,
+      data.acknowledgedAt ?? data.acknowledged_at ?? null,
+      data.onTheWayAt ?? data.on_the_way_at ?? null,
+      data.startedAt ?? data.started_at ?? null,
       data.cancelledAt ?? null,
       data.completedAt ?? null
     ]
@@ -394,6 +406,9 @@ export function updateBooking(id, fields = {}, options = {}) {
     'vat_pence',
     'total_price_pence',
     'cancellation_reason',
+    'acknowledged_at',
+    'on_the_way_at',
+    'started_at',
     'cancelled_at',
     'completed_at'
   ];

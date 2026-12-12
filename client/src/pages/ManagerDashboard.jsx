@@ -30,6 +30,7 @@ import {
   formatDate,
   formatDateTime,
   formatGBP,
+  getLondonTodayIso,
   resolveAssetUrl
 } from '../api/client.js';
 import StatusBadge from '../components/StatusBadge.jsx';
@@ -65,16 +66,8 @@ const BOOKING_STATUS_OPTIONS = [
   'cancelled'
 ];
 
-function getTodayIso() {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
-
 function shiftIsoDate(isoDate, deltaDays) {
-  const [y, m, d] = String(isoDate || getTodayIso())
+  const [y, m, d] = String(isoDate || getLondonTodayIso())
     .split('-')
     .map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
@@ -82,7 +75,7 @@ function shiftIsoDate(isoDate, deltaDays) {
 }
 
 function shiftIsoMonth(isoDate, deltaMonths) {
-  const [y, m, d] = String(isoDate || getTodayIso())
+  const [y, m, d] = String(isoDate || getLondonTodayIso())
     .split('-')
     .map(Number);
   const dt = new Date(Date.UTC(y, m - 1 + deltaMonths, 1));
@@ -123,7 +116,7 @@ function inputGbpToPence(val) {
 }
 
 export default function ManagerDashboard() {
-  const todayIso = useMemo(() => getTodayIso(), []);
+  const todayIso = useMemo(() => getLondonTodayIso(), []);
   const [activeTab, setActiveTab] = useState('overview');
 
   const [banner, setBanner] = useState(null); // { type: 'success'|'error'|'info', text }

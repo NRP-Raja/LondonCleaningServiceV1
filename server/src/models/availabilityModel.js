@@ -1,4 +1,9 @@
 import { queryAll, queryGet, execute, withTransaction } from '../config/db.js';
+import {
+  getLondonDayOfWeek,
+  parseLondonDateTime,
+  shiftDateStr
+} from '../utils/londonTime.js';
 
 export function timeToMinutes(hhmm) {
   if (typeof hhmm !== 'string') return null;
@@ -81,12 +86,43 @@ export function deleteAvailabilitySlot(id, cleanerId = null) {
   return execute('DELETE FROM cleaner_availability WHERE id = ?', [id]);
 }
 
+function resolveTravelBufferMins(options = {}) {
+  if (
+    options &&
+    options.travelBufferMins !== undefined &&
+    options.travelBufferMins !== null
+  ) {
+    const parsed = Number(options.travelBufferMins);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  }
+  const row = queryGet(
+    "SELECT value FROM business_settings WHERE key = 'travel_buffer_mins'"
+  );
+  if (row && row.value !== undefined && row.value !== null && row.value !== '') {
+    const parsed = Number(row.value);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  }
+  return 0;
+}
+
 function evaluateSlotsForWindow(slots, dateStr, startTime, durationMins = 120) {
+  let dayOfWeek;
+  try {
+    parseLondonDateTime(dateStr, startTime);
+    dayOfWeek = getLondonDayOfWeek(dateStr);
+  } catch (err) {
+    return { available: false, reason: err?.message || 'Invalid date or time.' };
+  }
+
   const reqStart = timeToMinutes(startTime);
   if (reqStart === null) {
     return { available: false, reason: 'Invalid start time.' };
   }
-  const reqEnd = reqStart + Number(durationMins || 120);
+  const effectiveDurationMins = Number(durationMins || 120);
+  if (!Number.isFinite(effectiveDurationMins) || effectiveDurationMins <= 0) {
+    return { available: false, reason: 'Invalid booking duration.' };
+  }
+  const reqEnd = reqStart + effectiveDurationMins;
 
   const dateOverrides = slots.filter((slot) => slot.specific_date === dateStr);
   let checkedExplicitAvailableOverride = false;
@@ -125,7 +161,6 @@ function evaluateSlotsForWindow(slots, dateStr, startTime, durationMins = 120) {
   }
 
   if (!checkedExplicitAvailableOverride) {
-    const dayOfWeek = new Date(`${dateStr}T12:00:00Z`).getUTCDay();
     const weeklyWindows = slots.filter(
       (slot) =>
         (slot.specific_date === null || slot.specific_date === undefined) &&
@@ -279,7 +314,8 @@ export function isCleanerAvailable(
   dateStr,
   startTime,
   durationMins = 120,
-  excludeBookingId = null
+  excludeBookingId = null,
+  options = {}
 ) {
   const cleaner = queryGet(
     `SELECT u.id, u.is_active, cp.employment_status
@@ -289,41 +325,79 @@ export function isCleanerAvailable(
     [cleanerId]
   );
 
-  if (!cleaner || !cleaner.is_active || cleaner.employment_status === 'inactive') {
-    return { available: false, reason: 'Cleaner is inactive or unavailable.' };
+  if (
+    !cleaner ||
+    !cleaner.is_active ||
+    cleaner.employment_status === 'inactive' ||
+    cleaner.employment_status === 'off_duty'
+  ) {
+    return {
+      available: false,
+      reason: 'Cleaner is currently off duty or inactive.'
+    };
   }
 
-  const reqStart = timeToMinutes(startTime);
-  if (reqStart === null) {
-    return { available: false, reason: 'Invalid start time.' };
+  let reqStartDate;
+  try {
+    reqStartDate = parseLondonDateTime(dateStr, startTime);
+  } catch (err) {
+    return {
+      available: false,
+      reason: err?.message || 'Invalid date or time.'
+    };
   }
-  const reqEnd = reqStart + Number(durationMins || 120);
+
+  const effectiveDurationMins = Number(durationMins || 120);
+  if (!Number.isFinite(effectiveDurationMins) || effectiveDurationMins <= 0) {
+    return { available: false, reason: 'Invalid booking duration.' };
+  }
 
   const slots = listAvailabilityForCleaner(cleanerId);
-  const slotCheck = evaluateSlotsForWindow(slots, dateStr, startTime, durationMins);
+  const slotCheck = evaluateSlotsForWindow(
+    slots,
+    dateStr,
+    startTime,
+    effectiveDurationMins
+  );
   if (!slotCheck.available) {
     return slotCheck;
   }
 
-  // Check conflicting active bookings on the same date
-  const sameDayBookings = queryAll(
-    `SELECT id, reference_code, scheduled_time, estimated_duration_mins
+  // Check conflicting active bookings across prev/same/next dates (handles cross-midnight & DST)
+  const prevDate = shiftDateStr(dateStr, -1);
+  const nextDate = shiftDateStr(dateStr, 1);
+  const nearbyBookings = queryAll(
+    `SELECT id, reference_code, scheduled_date, scheduled_time, estimated_duration_mins
      FROM bookings
      WHERE cleaner_id = ?
-       AND scheduled_date = ?
+       AND scheduled_date IN (?, ?, ?)
        AND status NOT IN ('cancelled', 'completed')
        AND (? IS NULL OR id != ?)`,
-    [cleanerId, dateStr, excludeBookingId, excludeBookingId]
+    [cleanerId, prevDate, dateStr, nextDate, excludeBookingId, excludeBookingId]
   );
 
-  for (const job of sameDayBookings) {
-    const jobStart = timeToMinutes(job.scheduled_time);
-    if (jobStart === null) continue;
-    const jobEnd = jobStart + Number(job.estimated_duration_mins || 120);
-    if (reqStart < jobEnd && reqEnd > jobStart) {
+  const reqStartMs = reqStartDate.getTime();
+  const reqEndMs = reqStartMs + effectiveDurationMins * 60 * 1000;
+  const travelBufferMins = resolveTravelBufferMins(options);
+  const bufferMs = travelBufferMins * 60 * 1000;
+
+  for (const job of nearbyBookings) {
+    let jobStartDate;
+    try {
+      jobStartDate = parseLondonDateTime(job.scheduled_date, job.scheduled_time);
+    } catch {
+      continue;
+    }
+    const jobStartMs = jobStartDate.getTime();
+    const jobEndMs = jobStartMs + Number(job.estimated_duration_mins || 120) * 60 * 1000;
+
+    if (reqStartMs < jobEndMs + bufferMs && reqEndMs + bufferMs > jobStartMs) {
+      const directOverlap = reqStartMs < jobEndMs && reqEndMs > jobStartMs;
       return {
         available: false,
-        reason: `Cleaner already has booking ${job.reference_code} during this window.`
+        reason: directOverlap
+          ? `Cleaner already has booking ${job.reference_code} during this window.`
+          : `Cleaner requires a ${travelBufferMins}-minute travel buffer around booking ${job.reference_code}.`
       };
     }
   }

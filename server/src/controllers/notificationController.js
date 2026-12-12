@@ -1,4 +1,5 @@
 import { queryGet } from '../config/db.js';
+import { env } from '../config/env.js';
 import * as notificationModel from '../models/notificationModel.js';
 import * as auditModel from '../models/auditModel.js';
 import * as notificationService from '../services/notificationService.js';
@@ -84,7 +85,21 @@ export const markAllNotificationsRead = asyncHandler(async (req, res) => {
 
 export const runReminders = asyncHandler(async (req, res) => {
   let targetNow = new Date();
-  if (req.body?.now) {
+  const hasCustomNow =
+    req.body?.now !== undefined &&
+    req.body?.now !== null &&
+    req.body?.now !== '';
+  if (hasCustomNow) {
+    const isTestEnv =
+      env.nodeEnv === 'test' &&
+      (process.env.NODE_ENV || env.nodeEnv) === 'test';
+    if (!isTestEnv) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        'Custom "now" timestamp is only permitted in test environments.'
+      );
+    }
     const parsed = new Date(req.body.now);
     if (Number.isNaN(parsed.getTime())) {
       throw new AppError(

@@ -6,6 +6,7 @@ import * as jobReportModel from '../models/jobReportModel.js';
 import * as userModel from '../models/userModel.js';
 import * as workflowService from '../services/workflowService.js';
 import { signUploadUrl } from '../utils/uploadUrls.js';
+import { formatLondonDate } from '../utils/londonTime.js';
 import {
   AppError,
   asyncHandler,
@@ -19,11 +20,7 @@ const VALID_REPORT_TYPES = ['completion', 'issue'];
 const VALID_SEVERITIES = ['low', 'medium', 'high'];
 
 function getTodayDateStr() {
-  const d = new Date();
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  return formatLondonDate();
 }
 
 function parsePositiveId(raw, label = 'ID') {

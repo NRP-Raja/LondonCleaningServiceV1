@@ -2,9 +2,7 @@ import { queryGet, withTransaction } from '../config/db.js';
 import {
   AppError,
   isValidUkPostcode,
-  normalizeUkPostcode,
-  isValidDateString,
-  isValidTimeString
+  normalizeUkPostcode
 } from '../middleware/validate.js';
 import * as bookingModel from '../models/bookingModel.js';
 import * as userModel from '../models/userModel.js';
@@ -18,6 +16,7 @@ import * as pricingService from './pricingService.js';
 import * as paymentService from './paymentService.js';
 import * as policyService from './policyService.js';
 import * as notificationService from './notificationService.js';
+import { parseLondonDateTime } from '../utils/londonTime.js';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -27,6 +26,31 @@ const ALLOWED_STATUS_TRANSITIONS = {
   on_the_way: ['in_progress'],
   in_progress: ['completed']
 };
+
+function parseBoundedInteger(raw, defaultValue, field, min, max) {
+  if (raw === undefined || raw === null || raw === '') {
+    return defaultValue;
+  }
+  if (
+    typeof raw === 'boolean' ||
+    (typeof raw === 'string' && raw.trim() === '')
+  ) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      `Field "${field}" must be an integer between ${min} and ${max}.`
+    );
+  }
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < min || num > max) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      `Field "${field}" must be an integer between ${min} and ${max}.`
+    );
+  }
+  return num;
+}
 
 function parseOptionalExpectedVersion(raw) {
   if (raw === undefined || raw === null || raw === '') {
@@ -57,6 +81,10 @@ function buildSafeBookingSnapshot(booking) {
     version: Number(booking.version ?? 1),
     cleaner_id: booking.cleaner_id ?? null,
     cleaner_acknowledged: Boolean(booking.cleaner_acknowledged),
+    acknowledged_at: booking.acknowledged_at ?? null,
+    on_the_way_at: booking.on_the_way_at ?? null,
+    started_at: booking.started_at ?? null,
+    completed_at: booking.completed_at ?? null,
     scheduled_date: booking.scheduled_date,
     scheduled_time: booking.scheduled_time,
     original_scheduled_date:
@@ -175,24 +203,15 @@ export function createAndPayBooking({
   const scope =
     idempotencyScope || `booking:create:${customerUser?.id ?? 'guest'}`;
 
-  const bedrooms = payload.bedrooms !== undefined ? Number(payload.bedrooms) : 1;
-  const bathrooms = payload.bathrooms !== undefined ? Number(payload.bathrooms) : 1;
-  const squareFootage =
-    payload.squareFootage !== undefined
-      ? Number(payload.squareFootage)
-      : payload.square_footage !== undefined
-        ? Number(payload.square_footage)
-        : 0;
-
-  if (!Number.isFinite(bedrooms) || bedrooms < 0 || bedrooms > 30) {
-    throw new AppError(400, 'VALIDATION_ERROR', 'Bedrooms must be between 0 and 30.');
-  }
-  if (!Number.isFinite(bathrooms) || bathrooms < 0 || bathrooms > 30) {
-    throw new AppError(400, 'VALIDATION_ERROR', 'Bathrooms must be between 0 and 30.');
-  }
-  if (!Number.isFinite(squareFootage) || squareFootage < 0 || squareFootage > 100000) {
-    throw new AppError(400, 'VALIDATION_ERROR', 'Square footage must be 0 or greater.');
-  }
+  const bedrooms = parseBoundedInteger(payload.bedrooms, 1, 'bedrooms', 0, 30);
+  const bathrooms = parseBoundedInteger(payload.bathrooms, 1, 'bathrooms', 0, 30);
+  const squareFootage = parseBoundedInteger(
+    payload.squareFootage ?? payload.square_footage,
+    0,
+    'squareFootage',
+    0,
+    100000
+  );
 
   const quote = pricingService.calculateQuote({
     ...payload,
@@ -233,25 +252,7 @@ export function createAndPayBooking({
     payload.scheduledTime ?? payload.scheduled_time ?? ''
   ).trim();
 
-  if (!isValidDateString(scheduledDate)) {
-    throw new AppError(
-      400,
-      'INVALID_DATE',
-      'Please provide a valid scheduled date (YYYY-MM-DD).'
-    );
-  }
-  if (!isValidTimeString(scheduledTime)) {
-    throw new AppError(
-      400,
-      'INVALID_TIME',
-      'Please provide a valid scheduled time (HH:MM).'
-    );
-  }
-
-  const scheduledAt = policyService.combineScheduleDateTime(
-    scheduledDate,
-    scheduledTime
-  );
+  const scheduledAt = parseLondonDateTime(scheduledDate, scheduledTime);
   if (Number.isNaN(scheduledAt.getTime()) || scheduledAt <= new Date()) {
     throw new AppError(
       400,
@@ -512,7 +513,7 @@ export function assignCleaner({
       );
     }
 
-    if (['completed', 'cancelled'].includes(booking.status)) {
+    if (['pending', 'completed', 'cancelled'].includes(booking.status)) {
       throw new AppError(
         400,
         'INVALID_BOOKING_STATE',
@@ -566,6 +567,14 @@ export function assignCleaner({
     }
 
     if (!force) {
+      if (cleanerUser.employment_status === 'off_duty') {
+        throw new AppError(
+          409,
+          'CLEANER_UNAVAILABLE',
+          'Cleaner is currently off duty and cannot be assigned without a manager override.'
+        );
+      }
+
       const availability = availabilityModel.isCleanerAvailable(
         cleanerUser.id,
         booking.scheduled_date,
@@ -730,6 +739,7 @@ export function acknowledgeJob({
       booking.id,
       {
         cleaner_acknowledged: 1,
+        acknowledged_at: new Date().toISOString(),
         status: toStatus
       },
       {
@@ -761,20 +771,49 @@ export function acknowledgeJob({
 
 export function advanceJobStatus({
   bookingId,
-  cleanerUser,
+  cleanerUser = null,
   nextStatus,
-  expectedVersion = undefined
+  actorUser = null,
+  managerOverride = false,
+  overrideReason = null,
+  expectedVersion = undefined,
+  now = new Date()
 }) {
   const parsedBookingId = Number(bookingId);
   const parsedExpectedVersion = parseOptionalExpectedVersion(expectedVersion);
+  const isManagerOverride = Boolean(managerOverride);
+  const cleanOverrideReason =
+    overrideReason !== undefined && overrideReason !== null
+      ? String(overrideReason).trim()
+      : '';
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const nowIso = nowDate.toISOString();
 
-  const updated = withTransaction(() => {
+  const txResult = withTransaction(() => {
     const booking = bookingModel.findBookingById(parsedBookingId);
     if (!booking) {
       throw new AppError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
     }
 
-    if (!cleanerUser || Number(booking.cleaner_id) !== Number(cleanerUser.id)) {
+    if (isManagerOverride) {
+      if (!actorUser || actorUser.role !== 'manager') {
+        throw new AppError(
+          403,
+          'FORBIDDEN',
+          'Manager permissions are required to override job status.'
+        );
+      }
+      if (cleanOverrideReason.length < 5) {
+        throw new AppError(
+          400,
+          'OVERRIDE_REASON_REQUIRED',
+          'A manager override reason of at least 5 characters is required.'
+        );
+      }
+    } else if (
+      !cleanerUser ||
+      Number(booking.cleaner_id) !== Number(cleanerUser.id)
+    ) {
       throw new AppError(
         403,
         'FORBIDDEN',
@@ -802,13 +841,36 @@ export function advanceJobStatus({
       );
     }
 
+    if (!isManagerOverride) {
+      const windowCheck = policyService.evaluateJobStatusWindow(
+        booking,
+        nextStatus,
+        nowDate
+      );
+      if (!windowCheck.allowed) {
+        throw new AppError(
+          400,
+          windowCheck.code || 'SCHEDULE_WINDOW_BLOCKED',
+          windowCheck.reason
+        );
+      }
+    }
+
     const fromStatus = booking.status;
+    const beforeState = buildSafeBookingSnapshot(booking);
     const updateFields = {
       status: nextStatus,
       cleaner_acknowledged: 1
     };
-    if (nextStatus === 'completed') {
-      updateFields.completed_at = getSqliteNow();
+    if (!booking.acknowledged_at) {
+      updateFields.acknowledged_at = nowIso;
+    }
+    if (nextStatus === 'on_the_way') {
+      updateFields.on_the_way_at = nowIso;
+    } else if (nextStatus === 'in_progress') {
+      updateFields.started_at = nowIso;
+    } else if (nextStatus === 'completed') {
+      updateFields.completed_at = nowIso;
     }
 
     const savedBooking = bookingModel.updateBooking(booking.id, updateFields, {
@@ -820,60 +882,100 @@ export function advanceJobStatus({
       assignmentModel.deactivateActiveAssignment(booking.id, 'completed');
     }
 
-    const profile = userModel.findCleanerProfileByUserId(cleanerUser.id);
-    if (profile) {
-      if (nextStatus === 'on_the_way' || nextStatus === 'in_progress') {
-        if (profile.employment_status !== 'inactive') {
-          userModel.updateCleanerProfile(cleanerUser.id, {
-            employment_status: 'on_job'
+    const targetCleanerId = booking.cleaner_id ?? cleanerUser?.id ?? null;
+    const resolvedCleaner =
+      cleanerUser ||
+      (targetCleanerId ? userModel.findById(targetCleanerId) : null);
+
+    if (targetCleanerId) {
+      const profile = userModel.findCleanerProfileByUserId(targetCleanerId);
+      if (profile) {
+        if (nextStatus === 'on_the_way' || nextStatus === 'in_progress') {
+          if (profile.employment_status !== 'inactive') {
+            userModel.updateCleanerProfile(targetCleanerId, {
+              employment_status: 'on_job'
+            });
+          }
+        } else if (nextStatus === 'completed') {
+          const otherActive = queryGet(
+            `SELECT COUNT(*) AS count
+             FROM bookings
+             WHERE cleaner_id = ?
+               AND id != ?
+               AND status IN ('on_the_way', 'in_progress')`,
+            [targetCleanerId, booking.id]
+          );
+          const hasOtherActive = Number(otherActive?.count || 0) > 0;
+          const nextEmploymentStatus = hasOtherActive
+            ? 'on_job'
+            : profile.employment_status === 'inactive' ||
+                profile.employment_status === 'off_duty'
+              ? profile.employment_status
+              : 'available';
+
+          userModel.updateCleanerProfile(targetCleanerId, {
+            completed_jobs_count: Number(profile.completed_jobs_count || 0) + 1,
+            employment_status: nextEmploymentStatus
           });
         }
-      } else if (nextStatus === 'completed') {
-        const otherActive = queryGet(
-          `SELECT COUNT(*) AS count
-           FROM bookings
-           WHERE cleaner_id = ?
-             AND id != ?
-             AND status IN ('on_the_way', 'in_progress')`,
-          [cleanerUser.id, booking.id]
-        );
-        const hasOtherActive = Number(otherActive?.count || 0) > 0;
-        const nextEmploymentStatus = hasOtherActive
-          ? 'on_job'
-          : profile.employment_status === 'inactive' ||
-              profile.employment_status === 'off_duty'
-            ? profile.employment_status
-            : 'available';
-
-        userModel.updateCleanerProfile(cleanerUser.id, {
-          completed_jobs_count: Number(profile.completed_jobs_count || 0) + 1,
-          employment_status: nextEmploymentStatus
-        });
       }
+    }
+
+    const eventMetadata = {
+      cleaner_id: targetCleanerId
+    };
+    if (isManagerOverride) {
+      eventMetadata.manager_override = true;
+      eventMetadata.override_reason = cleanOverrideReason;
     }
 
     bookingModel.addBookingEvent({
       bookingId: booking.id,
-      actorUserId: cleanerUser.id,
-      actorRole: 'cleaner',
+      actorUserId: isManagerOverride ? actorUser.id : cleanerUser.id,
+      actorRole: isManagerOverride ? 'manager' : 'cleaner',
       eventType: 'status_changed',
       fromStatus,
       toStatus: nextStatus,
-      metadata: {
-        cleaner_id: cleanerUser.id
-      }
+      metadata: eventMetadata
     });
 
-    return savedBooking;
+    if (isManagerOverride) {
+      auditModel.recordAuditLog({
+        actorUserId: actorUser.id,
+        actorRole: 'manager',
+        action: 'booking.status_override',
+        targetType: 'booking',
+        targetId: booking.id,
+        beforeState,
+        afterState: buildSafeBookingSnapshot(savedBooking),
+        reason: cleanOverrideReason,
+        metadata: {
+          reference_code: booking.reference_code,
+          from_status: fromStatus,
+          to_status: nextStatus,
+          cleaner_id: targetCleanerId,
+          override_reason: cleanOverrideReason
+        }
+      });
+    }
+
+    return { savedBooking, resolvedCleaner };
   });
 
   if (nextStatus === 'completed') {
-    notificationService.notifyJobCompleted(updated, cleanerUser);
+    notificationService.notifyJobCompleted(
+      txResult.savedBooking,
+      txResult.resolvedCleaner
+    );
   } else {
-    notificationService.notifyJobStatusUpdate(updated, cleanerUser, nextStatus);
+    notificationService.notifyJobStatusUpdate(
+      txResult.savedBooking,
+      txResult.resolvedCleaner,
+      nextStatus
+    );
   }
 
-  return updated;
+  return txResult.savedBooking;
 }
 
 export function cancelBooking({
@@ -1198,20 +1300,7 @@ export function rescheduleBooking({
   const cleanReason = String(reason || '').trim();
   const parsedExpectedVersion = parseOptionalExpectedVersion(expectedVersion);
 
-  if (!isValidDateString(cleanDate)) {
-    throw new AppError(
-      400,
-      'INVALID_DATE',
-      'Please provide a valid new date (YYYY-MM-DD).'
-    );
-  }
-  if (!isValidTimeString(cleanTime)) {
-    throw new AppError(
-      400,
-      'INVALID_TIME',
-      'Please provide a valid new time (HH:MM).'
-    );
-  }
+  const newStart = parseLondonDateTime(cleanDate, cleanTime);
 
   const txResult = withTransaction(() => {
     const booking = bookingModel.findBookingById(parsedBookingId);
@@ -1252,13 +1341,9 @@ export function rescheduleBooking({
         cleanTime
       );
       if (!policy.allowed) {
-        throw new AppError(400, 'POLICY_BLOCKED', policy.reason);
+        throw new AppError(400, policy.code || 'POLICY_BLOCKED', policy.reason);
       }
     } else {
-      const newStart = policyService.combineScheduleDateTime(
-        cleanDate,
-        cleanTime
-      );
       if (Number.isNaN(newStart.getTime()) || newStart <= new Date()) {
         throw new AppError(
           400,
@@ -1515,6 +1600,32 @@ export function submitJobReport({
         'FORBIDDEN',
         'You can only submit reports for your assigned bookings.'
       );
+    }
+
+    if (normalizedType === 'completion') {
+      if (!['in_progress', 'completed'].includes(currentBooking.status)) {
+        throw new AppError(
+          400,
+          'INVALID_BOOKING_STATE',
+          `Completion reports can only be submitted for in-progress or completed jobs (current status: "${currentBooking.status}").`
+        );
+      }
+    } else if (normalizedType === 'issue') {
+      if (
+        ![
+          'assigned',
+          'rescheduled',
+          'on_the_way',
+          'in_progress',
+          'completed'
+        ].includes(currentBooking.status)
+      ) {
+        throw new AppError(
+          400,
+          'INVALID_BOOKING_STATE',
+          `Issue reports cannot be submitted for a booking with status "${currentBooking.status}".`
+        );
+      }
     }
 
     const created = jobReportModel.createJobReport({

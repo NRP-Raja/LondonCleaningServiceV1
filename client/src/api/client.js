@@ -204,16 +204,218 @@ export function formatGBP(pence) {
   return gbpFormatter.format(numeric / 100);
 }
 
+export const LONDON_TIMEZONE = 'Europe/London';
+
+const londonDateIsoFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: LONDON_TIMEZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit'
+});
+
+const londonPartsFormatter = new Intl.DateTimeFormat('en-GB', {
+  timeZone: LONDON_TIMEZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23'
+});
+
+function getLondonParts(date) {
+  const parts = londonPartsFormatter.formatToParts(date);
+  const map = {};
+  for (const part of parts) {
+    if (part.type !== 'literal') {
+      map[part.type] = Number(part.value);
+    }
+  }
+  return {
+    year: map.year,
+    month: map.month,
+    day: map.day,
+    hour: map.hour === 24 ? 0 : map.hour,
+    minute: map.minute,
+    second: map.second
+  };
+}
+
+function isRealCalendarDate(dateStr) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || '').trim());
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month - 1 &&
+    check.getUTCDate() === day
+  );
+}
+
+export function getLondonTodayIso(now = new Date()) {
+  const target = now instanceof Date ? now : new Date(now);
+  return londonDateIsoFormatter.format(target);
+}
+
+export function getLondonDateDaysAhead(days = 1, now = new Date()) {
+  const todayIso = getLondonTodayIso(now);
+  const [year, month, day] = todayIso.split('-').map(Number);
+  const shifted = new Date(Date.UTC(year, month - 1, day + Number(days || 0)));
+  return shifted.toISOString().slice(0, 10);
+}
+
+export function getLondonNowTimestamp(now = new Date()) {
+  const target = now instanceof Date ? now : new Date(now);
+  return target.getTime();
+}
+
+export function parseLondonDateTime(dateStr, timeStr) {
+  const cleanDate = String(dateStr || '').trim();
+  const cleanTime = String(timeStr || '').trim();
+  if (!isRealCalendarDate(cleanDate)) return null;
+
+  const timeMatch = /^(\d{2}):(\d{2})$/.exec(cleanTime);
+  if (!timeMatch) return null;
+  const hour = Number(timeMatch[1]);
+  const minute = Number(timeMatch[2]);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+
+  const [year, month, day] = cleanDate.split('-').map(Number);
+  const baseUtcMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+
+  // Check BST (UTC+1) first, then GMT (UTC+0)
+  const candidates = [new Date(baseUtcMs - 60 * 60 * 1000), new Date(baseUtcMs)];
+  const matches = candidates.filter((candidate) => {
+    const p = getLondonParts(candidate);
+    return (
+      p.year === year &&
+      p.month === month &&
+      p.day === day &&
+      p.hour === hour &&
+      p.minute === minute
+    );
+  });
+
+  if (matches.length === 0) {
+    // Non-existent wall time during UK spring-forward DST transition
+    return null;
+  }
+  return matches[0];
+}
+
+export function getScheduledWindowStatus(
+  scheduledDate,
+  scheduledTime,
+  cleanerAcknowledged,
+  status,
+  options = {}
+) {
+  const {
+    startedAt = null,
+    now = new Date(),
+    onTheWayLeadMins = 120,
+    inProgressLeadMins = 15,
+    minCompleteElapsedMins = 10
+  } = options || {};
+
+  const nowMs = getLondonNowTimestamp(now);
+  const scheduledAt = parseLondonDateTime(scheduledDate, scheduledTime);
+  const scheduledMs = scheduledAt ? scheduledAt.getTime() : null;
+  const minutesUntilStart =
+    scheduledMs !== null ? Math.ceil((scheduledMs - nowMs) / 60000) : null;
+
+  let onTheWay = { allowed: true, code: null, reason: '' };
+  if (!cleanerAcknowledged) {
+    onTheWay = {
+      allowed: false,
+      code: 'JOB_NOT_ACKNOWLEDGED',
+      reason: 'Acknowledge job first'
+    };
+  } else if (scheduledMs !== null && nowMs < scheduledMs - onTheWayLeadMins * 60000) {
+    onTheWay = {
+      allowed: false,
+      code: 'SCHEDULE_WINDOW_BLOCKED',
+      reason: 'Available 2h before scheduled London time'
+    };
+  }
+
+  let inProgress = { allowed: true, code: null, reason: '' };
+  if (scheduledMs !== null && nowMs < scheduledMs - inProgressLeadMins * 60000) {
+    inProgress = {
+      allowed: false,
+      code: 'SCHEDULE_WINDOW_BLOCKED',
+      reason: `Available ${inProgressLeadMins}m before scheduled London time`
+    };
+  }
+
+  let completed = { allowed: true, code: null, reason: '' };
+  if (scheduledMs !== null && nowMs < scheduledMs) {
+    completed = {
+      allowed: false,
+      code: 'SCHEDULE_WINDOW_BLOCKED',
+      reason: 'Available after scheduled London start time'
+    };
+  } else if (startedAt) {
+    const rawStarted = String(startedAt).trim();
+    const normalizedStarted = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(rawStarted)
+      ? `${rawStarted.replace(' ', 'T')}Z`
+      : rawStarted;
+    const startedDate = new Date(normalizedStarted);
+    if (
+      !Number.isNaN(startedDate.getTime()) &&
+      nowMs - startedDate.getTime() < minCompleteElapsedMins * 60000
+    ) {
+      completed = {
+        allowed: false,
+        code: 'SCHEDULE_WINDOW_BLOCKED',
+        reason: `Available ${minCompleteElapsedMins}m after starting cleaning`
+      };
+    }
+  }
+
+  let nextStatus = null;
+  let activeCheck = { allowed: true, code: null, reason: '' };
+  if (status === 'assigned' || status === 'rescheduled') {
+    nextStatus = 'on_the_way';
+    activeCheck = onTheWay;
+  } else if (status === 'on_the_way') {
+    nextStatus = 'in_progress';
+    activeCheck = inProgress;
+  } else if (status === 'in_progress') {
+    nextStatus = 'completed';
+    activeCheck = completed;
+  }
+
+  return {
+    scheduledAt,
+    nowMs,
+    minutesUntilStart,
+    nextStatus,
+    allowed: activeCheck.allowed,
+    code: activeCheck.code,
+    reason: activeCheck.reason,
+    onTheWay,
+    inProgress,
+    completed
+  };
+}
+
 export function formatDate(dateStr) {
   if (!dateStr) return '—';
   const raw = String(dateStr).trim();
   const parsed = /^\d{4}-\d{2}-\d{2}$/.test(raw)
-    ? new Date(`${raw}T12:00:00`)
+    ? new Date(`${raw}T12:00:00Z`)
     : new Date(raw);
 
   if (Number.isNaN(parsed.getTime())) return raw;
 
   return new Intl.DateTimeFormat('en-GB', {
+    timeZone: LONDON_TIMEZONE,
     day: 'numeric',
     month: 'short',
     year: 'numeric'
@@ -231,6 +433,7 @@ export function formatDateTime(dateStr) {
   if (Number.isNaN(parsed.getTime())) return raw;
 
   return new Intl.DateTimeFormat('en-GB', {
+    timeZone: LONDON_TIMEZONE,
     day: 'numeric',
     month: 'short',
     year: 'numeric',

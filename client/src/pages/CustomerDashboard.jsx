@@ -22,6 +22,7 @@ import {
   formatDate,
   formatDateTime,
   formatGBP,
+  getLondonDateDaysAhead,
   resolveAssetUrl
 } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
@@ -44,15 +45,6 @@ function getStageIndex(booking) {
   }
   const idx = STEPPER_STAGES.findIndex((s) => s.key === booking.status);
   return idx >= 0 ? idx : 0;
-}
-
-function getDateDaysAhead(daysAhead = 1) {
-  const d = new Date();
-  d.setDate(d.getDate() + daysAhead);
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
 }
 
 function formatDuration(mins) {
@@ -111,7 +103,7 @@ export default function CustomerDashboard() {
 
   // Reschedule Modal
   const [rescheduleTarget, setRescheduleTarget] = useState(null);
-  const [newDate, setNewDate] = useState(() => getDateDaysAhead(2));
+  const [newDate, setNewDate] = useState(() => getLondonDateDaysAhead(2));
   const [newTime, setNewTime] = useState('09:30');
   const [rescheduleReason, setRescheduleReason] = useState('');
   const [rescheduleError, setRescheduleError] = useState('');
@@ -183,7 +175,7 @@ export default function CustomerDashboard() {
     setRescheduleTarget(booking);
     setRescheduleError('');
     setRescheduleReason('');
-    setNewDate(booking.scheduled_date || getDateDaysAhead(2));
+    setNewDate(booking.scheduled_date || getLondonDateDaysAhead(2));
     setNewTime(
       TIME_SLOTS.includes(booking.scheduled_time)
         ? booking.scheduled_time
@@ -212,7 +204,7 @@ export default function CustomerDashboard() {
       setBanner(
         `Appointment ${rescheduleTarget.reference_code} rescheduled to ${formatDate(
           newDate
-        )} at ${newTime}.`
+        )} at ${newTime} (London time).`
       );
       setRescheduleTarget(null);
       await loadBookings();
@@ -456,6 +448,7 @@ export default function CustomerDashboard() {
               const canModify = ![
                 'completed',
                 'cancelled',
+                'on_the_way',
                 'in_progress'
               ].includes(booking.status);
 
@@ -547,7 +540,7 @@ export default function CustomerDashboard() {
                             size={13}
                             style={{ display: 'inline', verticalAlign: '-2px', marginRight: 4 }}
                           />
-                          {booking.scheduled_time} (
+                          {booking.scheduled_time} London time (
                           {formatDuration(booking.estimated_duration_mins)})
                         </span>
                       </div>
@@ -699,6 +692,12 @@ export default function CustomerDashboard() {
                         <span>Timeline</span>
                       </button>
 
+                      {booking.status === 'on_the_way' && (
+                        <span className="text-sage" style={{ fontSize: '0.8rem' }}>
+                          Specialist on the way — changes closed
+                        </span>
+                      )}
+
                       {canModify && (
                         <>
                           <button
@@ -843,12 +842,12 @@ export default function CustomerDashboard() {
 
                 <div className="field">
                   <label className="label" htmlFor="customer-reschedule-date">
-                    New Date
+                    New Date (London time)
                   </label>
                   <input
                     id="customer-reschedule-date"
                     type="date"
-                    min={getDateDaysAhead(1)}
+                    min={getLondonDateDaysAhead(1)}
                     className="input"
                     value={newDate}
                     onChange={(e) => setNewDate(e.target.value)}
@@ -857,7 +856,7 @@ export default function CustomerDashboard() {
                 </div>
 
                 <div className="field">
-                  <span className="label">New Arrival Slot</span>
+                  <span className="label">New Arrival Slot (Europe/London)</span>
                   <div className="time-slots-grid">
                     {TIME_SLOTS.map((slot) => (
                       <button

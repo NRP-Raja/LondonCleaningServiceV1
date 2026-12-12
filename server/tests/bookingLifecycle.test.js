@@ -3,12 +3,17 @@ process.env.DB_PATH = ':memory:';
 import fs from 'node:fs';
 import path from 'node:path';
 import request from 'supertest';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeDb, initDb } from '../src/config/db.js';
 import { env } from '../src/config/env.js';
 import { runSeed } from '../src/db/seed.js';
 import { createApp } from '../src/app.js';
 import * as userModel from '../src/models/userModel.js';
+import {
+  formatLondonDate,
+  formatLondonTime,
+  parseLondonDateTime
+} from '../src/utils/londonTime.js';
 
 const TINY_PNG_BUFFER = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -38,14 +43,9 @@ function getNextWorkingDayStr(minDaysAhead = 7) {
 
 function getLocalDateTimeHoursAhead(hoursAhead = 8) {
   const d = new Date(Date.now() + hoursAhead * 60 * 60 * 1000);
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const min = String(d.getMinutes()).padStart(2, '0');
   return {
-    scheduledDate: `${yyyy}-${mm}-${dd}`,
-    scheduledTime: `${hh}:${min}`
+    scheduledDate: formatLondonDate(d),
+    scheduledTime: formatLondonTime(d)
   };
 }
 
@@ -60,6 +60,7 @@ describe('End-to-End Connected Booking Lifecycle', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     closeDb();
     while (createdUploadFiles.length > 0) {
       const filePath = createdUploadFiles.pop();
@@ -74,9 +75,9 @@ describe('End-to-End Connected Booking Lifecycle', () => {
   });
 
   it('completes full lifecycle: quote -> customer booking -> notifications -> manager assign -> cleaner workflow + photo/issue reports -> completion -> 24h reminders', async () => {
-    const customerAuth = await loginAs(app, 'oliver.bennett@example.co.uk');
-    const managerAuth = await loginAs(app, 'manager@thamesmayfair.co.uk');
-    const cleanerAuth = await loginAs(app, 'amelia.clark@thamesmayfair.co.uk');
+    let customerAuth = await loginAs(app, 'oliver.bennett@example.co.uk');
+    let managerAuth = await loginAs(app, 'manager@thamesmayfair.co.uk');
+    let cleanerAuth = await loginAs(app, 'amelia.clark@thamesmayfair.co.uk');
 
     const initialCleanerProfile = userModel.findCleanerWithProfile(
       cleanerAuth.user.id
@@ -226,12 +227,33 @@ describe('End-to-End Connected Booking Lifecycle', () => {
       )
     ).toBe(true);
 
+    // Attempting on_the_way 8 days early must be rejected by real scheduled-time enforcement
+    const earlyOnWayRes = await request(app)
+      .patch(`/api/cleaner/jobs/${createdBooking.id}/status`)
+      .set('Authorization', `Bearer ${cleanerAuth.token}`)
+      .send({ status: 'on_the_way' });
+    expect(earlyOnWayRes.status).toBe(400);
+    expect(earlyOnWayRes.body.error.code).toBe('SCHEDULE_WINDOW_BLOCKED');
+
+    // Advance simulated clock to 30 minutes before the Europe/London scheduled start
+    const scheduledAt = parseLondonDateTime(appointmentDate, '10:00');
+    vi.useFakeTimers({ shouldAdvanceTime: false, toFake: ['Date'] });
+    vi.setSystemTime(new Date(scheduledAt.getTime() - 30 * 60 * 1000));
+
+    // Re-issue auth tokens at the simulated appointment date (since 8 days > 7d JWT TTL)
+    customerAuth = await loginAs(app, 'oliver.bennett@example.co.uk');
+    managerAuth = await loginAs(app, 'manager@thamesmayfair.co.uk');
+    cleanerAuth = await loginAs(app, 'amelia.clark@thamesmayfair.co.uk');
+
     const onWayRes = await request(app)
       .patch(`/api/cleaner/jobs/${createdBooking.id}/status`)
       .set('Authorization', `Bearer ${cleanerAuth.token}`)
       .send({ status: 'on_the_way' });
     expect(onWayRes.status).toBe(200);
     expect(onWayRes.body.job.status).toBe('on_the_way');
+
+    // Advance simulated clock to the exact Europe/London scheduled start time
+    vi.setSystemTime(scheduledAt);
 
     const inProgRes = await request(app)
       .patch(`/api/cleaner/jobs/${createdBooking.id}/status`)
@@ -314,6 +336,9 @@ describe('End-to-End Connected Booking Lifecycle', () => {
           n.title.includes('HIGH PRIORITY')
       )
     ).toBe(true);
+
+    // Advance simulated clock to +15 minutes after scheduled start (>= 10 min min elapsed)
+    vi.setSystemTime(new Date(scheduledAt.getTime() + 15 * 60 * 1000));
 
     // Complete job
     const completeRes = await request(app)

@@ -110,7 +110,8 @@ export function sendNotification({
   type,
   title,
   message,
-  channel = 'both'
+  channel = 'both',
+  scheduledSlot = null
 }) {
   if (!recipientUserId && !recipientEmail) {
     return null;
@@ -125,7 +126,8 @@ export function sendNotification({
     type,
     title,
     message,
-    channel: normalizedChannel
+    channel: normalizedChannel,
+    scheduledSlot: scheduledSlot ?? null
   });
 
   if (normalizedChannel === 'email' || normalizedChannel === 'both') {
@@ -505,15 +507,26 @@ export function notifyRefundProcessed(booking, payment, refundAmountPence) {
   });
 }
 
-function reminderExists(bookingId, recipientUserId, recipientEmail) {
+function reminderExists(
+  bookingId,
+  recipientUserId,
+  recipientEmail,
+  scheduledSlot = ''
+) {
   const row = queryGet(
     `SELECT id
      FROM notifications
      WHERE booking_id = ?
        AND type = 'appointment_reminder'
        AND COALESCE(recipient_user_id, 0) = COALESCE(?, 0)
-       AND COALESCE(recipient_email, '') = COALESCE(?, '')`,
-    [bookingId, recipientUserId ?? null, recipientEmail ?? null]
+       AND COALESCE(recipient_email, '') = COALESCE(?, '')
+       AND COALESCE(scheduled_slot, '') = ?`,
+    [
+      bookingId,
+      recipientUserId ?? null,
+      recipientEmail ?? null,
+      scheduledSlot ?? ''
+    ]
   );
   return Boolean(row);
 }
@@ -532,7 +545,12 @@ export function dispatchUpcomingReminders(now = new Date()) {
   const reminders = [];
 
   for (const b of candidates) {
-    const startAt = combineScheduleDateTime(b.scheduled_date, b.scheduled_time);
+    let startAt;
+    try {
+      startAt = combineScheduleDateTime(b.scheduled_date, b.scheduled_time);
+    } catch {
+      continue;
+    }
     if (
       Number.isNaN(startAt.getTime()) ||
       startAt < nowDate ||
@@ -541,10 +559,14 @@ export function dispatchUpcomingReminders(now = new Date()) {
       continue;
     }
 
+    const scheduledSlot = `${b.scheduled_date} ${b.scheduled_time}`;
+
     const { recipientUserId, recipientEmail, customerName } =
       getCustomerRecipient(b);
     if (recipientUserId || recipientEmail) {
-      if (!reminderExists(b.id, recipientUserId, recipientEmail)) {
+      if (
+        !reminderExists(b.id, recipientUserId, recipientEmail, scheduledSlot)
+      ) {
         const cleanerNote = b.cleaner_name
           ? ` Your assigned specialist is ${b.cleaner_name}.`
           : '';
@@ -555,7 +577,8 @@ export function dispatchUpcomingReminders(now = new Date()) {
           type: 'appointment_reminder',
           title: `Appointment Reminder (${b.reference_code})`,
           message: `Hello ${customerName}, this is a reminder for your ${b.service_name || 'cleaning'} appointment (${b.reference_code}) at ${b.address_line1} (${b.postcode}) on ${b.scheduled_date} at ${b.scheduled_time}.${cleanerNote}`,
-          channel: 'both'
+          channel: 'both',
+          scheduledSlot
         });
         if (notif) {
           reminders.push({
@@ -564,6 +587,7 @@ export function dispatchUpcomingReminders(now = new Date()) {
             recipientRole: b.customer_id ? 'customer' : 'guest',
             recipientUserId,
             recipientEmail,
+            scheduledSlot,
             notification: notif
           });
         }
@@ -574,7 +598,12 @@ export function dispatchUpcomingReminders(now = new Date()) {
       const cleaner = getCleanerRecipient(b);
       if (
         (cleaner.recipientUserId || cleaner.recipientEmail) &&
-        !reminderExists(b.id, cleaner.recipientUserId, cleaner.recipientEmail)
+        !reminderExists(
+          b.id,
+          cleaner.recipientUserId,
+          cleaner.recipientEmail,
+          scheduledSlot
+        )
       ) {
         const notif = sendNotification({
           recipientUserId: cleaner.recipientUserId,
@@ -583,7 +612,8 @@ export function dispatchUpcomingReminders(now = new Date()) {
           type: 'appointment_reminder',
           title: `Upcoming Job Reminder (${b.reference_code})`,
           message: `Reminder: You are scheduled for ${b.service_name || 'a clean'} (${b.reference_code}) at ${b.address_line1} (${b.postcode}) on ${b.scheduled_date} at ${b.scheduled_time}.`,
-          channel: 'both'
+          channel: 'both',
+          scheduledSlot
         });
         if (notif) {
           reminders.push({
@@ -592,6 +622,7 @@ export function dispatchUpcomingReminders(now = new Date()) {
             recipientRole: 'cleaner',
             recipientUserId: cleaner.recipientUserId,
             recipientEmail: cleaner.recipientEmail,
+            scheduledSlot,
             notification: notif
           });
         }

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import request from 'supertest';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   closeDb,
   execute,
@@ -22,6 +22,7 @@ import * as userModel from '../src/models/userModel.js';
 import * as assignmentModel from '../src/models/assignmentModel.js';
 import * as auditModel from '../src/models/auditModel.js';
 import * as availabilityModel from '../src/models/availabilityModel.js';
+import { parseLondonDateTime } from '../src/utils/londonTime.js';
 import { createOnlineBackup } from '../../scripts/backup-db.mjs';
 
 async function loginAs(app, email, password = 'LondonClean2026!') {
@@ -97,14 +98,15 @@ describe('Phase 1: Data Integrity, Concurrency Protection & Idempotency', () => 
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     closeDb();
   });
 
   describe('Scenario 1 — Repeated & simultaneous cleaner assignments (DI-2, DI-6)', () => {
     it('keeps in-flight status, on_job state, assignment row, and events intact on repeated same-cleaner assign', async () => {
       const customerAuth = await loginAs(app, 'oliver.bennett@example.co.uk');
-      const managerAuth = await loginAs(app, 'manager@thamesmayfair.co.uk');
-      const ameliaAuth = await loginAs(app, 'amelia.clark@thamesmayfair.co.uk');
+      let managerAuth = await loginAs(app, 'manager@thamesmayfair.co.uk');
+      let ameliaAuth = await loginAs(app, 'amelia.clark@thamesmayfair.co.uk');
 
       const wednesday = getNextDateForDayOfWeek(3, 8);
       const createRes = await createCustomerBooking(app, customerAuth.token, {
@@ -128,90 +130,104 @@ describe('Phase 1: Data Integrity, Concurrency Protection & Idempotency', () => 
         .set('Authorization', `Bearer ${ameliaAuth.token}`);
       expect(ackRes.status).toBe(200);
 
-      const onWayRes = await request(app)
-        .patch(`/api/cleaner/jobs/${bookingId}/status`)
-        .set('Authorization', `Bearer ${ameliaAuth.token}`)
-        .send({ status: 'on_the_way' });
-      expect(onWayRes.status).toBe(200);
-      expect(onWayRes.body.job.status).toBe('on_the_way');
+      const scheduledAt = parseLondonDateTime(wednesday, '10:00');
+      vi.useFakeTimers({ shouldAdvanceTime: false, toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date(scheduledAt.getTime() - 30 * 60 * 1000));
+        managerAuth = await loginAs(app, 'manager@thamesmayfair.co.uk');
+        ameliaAuth = await loginAs(app, 'amelia.clark@thamesmayfair.co.uk');
 
-      // Re-assign same cleaner while on_the_way -> idempotent no-op
-      const eventsBeforeOnWayRepeat = bookingModel.listBookingEvents(bookingId).length;
-      const notifsBeforeOnWayRepeat = queryGet(
-        'SELECT COUNT(*) AS count FROM notifications WHERE booking_id = ?',
-        [bookingId]
-      ).count;
+        const onWayRes = await request(app)
+          .patch(`/api/cleaner/jobs/${bookingId}/status`)
+          .set('Authorization', `Bearer ${ameliaAuth.token}`)
+          .send({ status: 'on_the_way' });
+        expect(onWayRes.status).toBe(200);
+        expect(onWayRes.body.job.status).toBe('on_the_way');
 
-      const repeatOnWay = await request(app)
-        .patch(`/api/manager/bookings/${bookingId}/assign`)
-        .set('Authorization', `Bearer ${managerAuth.token}`)
-        .send({ cleaner_id: ameliaAuth.user.id });
-      expect(repeatOnWay.status).toBe(200);
-      expect(repeatOnWay.body.booking.status).toBe('on_the_way');
-      expect(repeatOnWay.body.booking.cleaner_acknowledged).toBe(true);
-      expect(
-        userModel.findCleanerWithProfile(ameliaAuth.user.id).employment_status
-      ).toBe('on_job');
-      expect(bookingModel.listBookingEvents(bookingId).length).toBe(
-        eventsBeforeOnWayRepeat
-      );
-      expect(
-        queryGet(
+        // Re-assign same cleaner while on_the_way -> idempotent no-op
+        const eventsBeforeOnWayRepeat = bookingModel.listBookingEvents(bookingId).length;
+        const notifsBeforeOnWayRepeat = queryGet(
           'SELECT COUNT(*) AS count FROM notifications WHERE booking_id = ?',
           [bookingId]
-        ).count
-      ).toBe(notifsBeforeOnWayRepeat);
+        ).count;
 
-      // Advance to in_progress and repeat same-cleaner assign again
-      const inProgRes = await request(app)
-        .patch(`/api/cleaner/jobs/${bookingId}/status`)
-        .set('Authorization', `Bearer ${ameliaAuth.token}`)
-        .send({ status: 'in_progress' });
-      expect(inProgRes.status).toBe(200);
-      expect(inProgRes.body.job.status).toBe('in_progress');
+        const repeatOnWay = await request(app)
+          .patch(`/api/manager/bookings/${bookingId}/assign`)
+          .set('Authorization', `Bearer ${managerAuth.token}`)
+          .send({ cleaner_id: ameliaAuth.user.id });
+        expect(repeatOnWay.status).toBe(200);
+        expect(repeatOnWay.body.booking.status).toBe('on_the_way');
+        expect(repeatOnWay.body.booking.cleaner_acknowledged).toBe(true);
+        expect(
+          userModel.findCleanerWithProfile(ameliaAuth.user.id).employment_status
+        ).toBe('on_job');
+        expect(bookingModel.listBookingEvents(bookingId).length).toBe(
+          eventsBeforeOnWayRepeat
+        );
+        expect(
+          queryGet(
+            'SELECT COUNT(*) AS count FROM notifications WHERE booking_id = ?',
+            [bookingId]
+          ).count
+        ).toBe(notifsBeforeOnWayRepeat);
 
-      const eventsBeforeInProgRepeat = bookingModel.listBookingEvents(bookingId).length;
-      const notifsBeforeInProgRepeat = queryGet(
-        'SELECT COUNT(*) AS count FROM notifications WHERE booking_id = ?',
-        [bookingId]
-      ).count;
+        // Advance to in_progress and repeat same-cleaner assign again
+        vi.setSystemTime(scheduledAt);
 
-      const repeatInProg = await request(app)
-        .patch(`/api/manager/bookings/${bookingId}/assign`)
-        .set('Authorization', `Bearer ${managerAuth.token}`)
-        .send({ cleaner_id: ameliaAuth.user.id });
-      expect(repeatInProg.status).toBe(200);
-      expect(repeatInProg.body.booking.status).toBe('in_progress');
-      expect(repeatInProg.body.booking.cleaner_acknowledged).toBe(true);
-      expect(
-        userModel.findCleanerWithProfile(ameliaAuth.user.id).employment_status
-      ).toBe('on_job');
-      expect(bookingModel.listBookingEvents(bookingId).length).toBe(
-        eventsBeforeInProgRepeat
-      );
-      expect(
-        queryGet(
+        const inProgRes = await request(app)
+          .patch(`/api/cleaner/jobs/${bookingId}/status`)
+          .set('Authorization', `Bearer ${ameliaAuth.token}`)
+          .send({ status: 'in_progress' });
+        expect(inProgRes.status).toBe(200);
+        expect(inProgRes.body.job.status).toBe('in_progress');
+
+        const eventsBeforeInProgRepeat = bookingModel.listBookingEvents(bookingId).length;
+        const notifsBeforeInProgRepeat = queryGet(
           'SELECT COUNT(*) AS count FROM notifications WHERE booking_id = ?',
           [bookingId]
-        ).count
-      ).toBe(notifsBeforeInProgRepeat);
+        ).count;
 
-      // Strictly 1 active row in booking_assignments
-      const assignments = assignmentModel.listAssignmentsForBooking(bookingId);
-      const activeAssignments = assignments.filter((a) => a.is_active === 1);
-      expect(activeAssignments).toHaveLength(1);
-      expect(assignments).toHaveLength(1);
-      expect(activeAssignments[0].cleaner_id).toBe(ameliaAuth.user.id);
+        const repeatInProg = await request(app)
+          .patch(`/api/manager/bookings/${bookingId}/assign`)
+          .set('Authorization', `Bearer ${managerAuth.token}`)
+          .send({ cleaner_id: ameliaAuth.user.id });
+        expect(repeatInProg.status).toBe(200);
+        expect(repeatInProg.body.booking.status).toBe('in_progress');
+        expect(repeatInProg.body.booking.cleaner_acknowledged).toBe(true);
+        expect(
+          userModel.findCleanerWithProfile(ameliaAuth.user.id).employment_status
+        ).toBe('on_job');
+        expect(bookingModel.listBookingEvents(bookingId).length).toBe(
+          eventsBeforeInProgRepeat
+        );
+        expect(
+          queryGet(
+            'SELECT COUNT(*) AS count FROM notifications WHERE booking_id = ?',
+            [bookingId]
+          ).count
+        ).toBe(notifsBeforeInProgRepeat);
 
-      // Complete job -> deactivates active booking_assignments row with 'completed'
-      const completeRes = await request(app)
-        .patch(`/api/cleaner/jobs/${bookingId}/status`)
-        .set('Authorization', `Bearer ${ameliaAuth.token}`)
-        .send({ status: 'completed' });
-      expect(completeRes.status).toBe(200);
-      const finalAssignments = assignmentModel.listAssignmentsForBooking(bookingId);
-      expect(finalAssignments.filter((a) => a.is_active === 1)).toHaveLength(0);
-      expect(finalAssignments[0].unassigned_reason).toBe('completed');
+        // Strictly 1 active row in booking_assignments
+        const assignments = assignmentModel.listAssignmentsForBooking(bookingId);
+        const activeAssignments = assignments.filter((a) => a.is_active === 1);
+        expect(activeAssignments).toHaveLength(1);
+        expect(assignments).toHaveLength(1);
+        expect(activeAssignments[0].cleaner_id).toBe(ameliaAuth.user.id);
+
+        // Complete job -> deactivates active booking_assignments row with 'completed'
+        vi.setSystemTime(new Date(scheduledAt.getTime() + 15 * 60 * 1000));
+
+        const completeRes = await request(app)
+          .patch(`/api/cleaner/jobs/${bookingId}/status`)
+          .set('Authorization', `Bearer ${ameliaAuth.token}`)
+          .send({ status: 'completed' });
+        expect(completeRes.status).toBe(200);
+        const finalAssignments = assignmentModel.listAssignmentsForBooking(bookingId);
+        expect(finalAssignments.filter((a) => a.is_active === 1)).toHaveLength(0);
+        expect(finalAssignments[0].unassigned_reason).toBe('completed');
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('prevents double-booking when Promise.all assigns the same cleaner to two overlapping bookings', async () => {

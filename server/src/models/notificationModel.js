@@ -8,12 +8,13 @@ export function createNotification({
   title,
   message,
   channel = 'both',
-  isRead = 0
+  isRead = 0,
+  scheduledSlot = null
 }) {
   const res = execute(
     `INSERT INTO notifications (
-      recipient_user_id, recipient_email, booking_id, type, title, message, channel, is_read
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      recipient_user_id, recipient_email, booking_id, type, title, message, channel, is_read, scheduled_slot
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       recipientUserId,
       recipientEmail,
@@ -22,7 +23,8 @@ export function createNotification({
       title,
       message,
       channel,
-      isRead ? 1 : 0
+      isRead ? 1 : 0,
+      scheduledSlot
     ]
   );
   return queryGet('SELECT * FROM notifications WHERE id = ?', [
