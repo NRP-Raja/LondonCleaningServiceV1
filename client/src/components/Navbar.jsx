@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { Link, NavLink, useNavigate } from 'react-router-dom';
-import { LogOut, Menu, X } from 'lucide-react';
+import { LogOut, Menu, ShieldCheck, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.jsx';
+import AccountSecurityModal from './AccountSecurityModal.jsx';
 import NotificationBell from './NotificationBell.jsx';
 import { getDashboardPathForRole } from './ProtectedRoute.jsx';
 
@@ -9,9 +10,11 @@ export default function Navbar() {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [securityOpen, setSecurityOpen] = useState(false);
 
   async function handleLogout() {
     setMobileOpen(false);
+    setSecurityOpen(false);
     await logout();
     navigate('/login');
   }
@@ -87,6 +90,15 @@ export default function Navbar() {
                 <span className="nav-user-role">{user.role}</span>
               </div>
               <button
+                id="nav-security-btn"
+                type="button"
+                className="btn btn-secondary btn-sm nav-desktop-auth"
+                onClick={() => setSecurityOpen(true)}
+              >
+                <ShieldCheck size={15} aria-hidden="true" />
+                <span>Security</span>
+              </button>
+              <button
                 id="nav-logout-btn"
                 type="button"
                 className="btn btn-secondary btn-sm nav-desktop-auth"
@@ -144,14 +156,27 @@ export default function Navbar() {
                 </div>
                 <div className="nav-user-role">{user.role}</div>
               </div>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={handleLogout}
-              >
-                <LogOut size={15} aria-hidden="true" />
-                <span>Sign Out</span>
-              </button>
+              <div className="cluster">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setMobileOpen(false);
+                    setSecurityOpen(true);
+                  }}
+                >
+                  <ShieldCheck size={15} aria-hidden="true" />
+                  <span>Security</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={handleLogout}
+                >
+                  <LogOut size={15} aria-hidden="true" />
+                  <span>Sign Out</span>
+                </button>
+              </div>
             </>
           ) : (
             <div className="cluster" style={{ width: '100%' }}>
@@ -175,6 +200,11 @@ export default function Navbar() {
           )}
         </div>
       </div>
+
+      <AccountSecurityModal
+        isOpen={securityOpen}
+        onClose={() => setSecurityOpen(false)}
+      />
     </header>
   );
 }

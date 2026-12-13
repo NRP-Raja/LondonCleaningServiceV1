@@ -96,6 +96,7 @@ describe('RBAC, Ownership & Data Isolation', () => {
   it('returns 401 for unauthenticated requests to protected customer, cleaner, manager, and notification routes', async () => {
     const endpoints = [
       ['get', '/api/auth/me'],
+      ['post', '/api/auth/claim-guest/request-otp'],
       ['post', '/api/auth/claim-guest'],
       ['get', '/api/customer/bookings'],
       ['get', '/api/customer/bookings/1'],
@@ -113,6 +114,7 @@ describe('RBAC, Ownership & Data Isolation', () => {
       ['get', '/api/manager/cleaners'],
       ['get', '/api/manager/customers'],
       ['get', '/api/manager/financials'],
+      ['post', '/api/manager/payments/reconcile'],
       ['get', '/api/manager/reports'],
       ['get', '/api/manager/exports/bookings'],
       ['get', '/api/notifications'],
@@ -139,6 +141,7 @@ describe('RBAC, Ownership & Data Isolation', () => {
       ['get', '/api/manager/cleaners'],
       ['get', '/api/manager/customers'],
       ['get', '/api/manager/financials'],
+      ['post', '/api/manager/payments/reconcile'],
       ['get', '/api/manager/exports/bookings?format=csv'],
       ['post', '/api/notifications/reminders/run']
     ];
@@ -448,12 +451,11 @@ describe('RBAC, Ownership & Data Isolation', () => {
     expect(remainingUploads).toEqual([]);
   });
 
-  it('forbids a cleaner account from accessing ALL 24 managerRoutes endpoints and POST /api/notifications/reminders/run (403)', async () => {
+  it('forbids a cleaner account from accessing managerRoutes endpoints (including reconcile) and POST /api/notifications/reminders/run (403)', async () => {
     const ameliaAuth = await loginAs(app, 'amelia.clark@thamesmayfair.co.uk');
     const rescheduleDate = futureDateStr(9);
 
-    // Exhaustive matrix covering every single route in server/src/routes/managerRoutes.js (24 routes)
-    // plus manager-only POST /api/notifications/reminders/run
+    // Exhaustive matrix covering managerRoutes endpoints + POST /api/notifications/reminders/run
     const forbiddenManagerEndpoints = [
       ['get', '/api/manager/overview'],
       ['get', '/api/manager/bookings'],
@@ -486,6 +488,7 @@ describe('RBAC, Ownership & Data Isolation', () => {
       ['get', '/api/manager/settings'],
       ['put', '/api/manager/settings', { vat_rate_percent: 0 }],
       ['get', '/api/manager/financials'],
+      ['post', '/api/manager/payments/reconcile', {}],
       ['post', '/api/manager/payments/1/refund', { amount_pence: 100 }],
       ['get', '/api/manager/reports'],
       ['patch', '/api/manager/reports/1', { status: 'resolved' }],
@@ -494,7 +497,7 @@ describe('RBAC, Ownership & Data Isolation', () => {
       ['post', '/api/notifications/reminders/run', {}]
     ];
 
-    expect(forbiddenManagerEndpoints).toHaveLength(25);
+    expect(forbiddenManagerEndpoints).toHaveLength(26);
 
     for (const [method, url, body] of forbiddenManagerEndpoints) {
       let req = request(app)

@@ -25,13 +25,81 @@ const WEAK_SECRETS = new Set([
 
 const PLACEHOLDER_SECRET_PATTERNS = [
   /^(replace[-_]?with|change[-_]?me|your[-_]?secret|example|placeholder)/i,
+  /^(sk|pk|whsec|re)_(test|live)?_?(replace|placeholder|example|changeme|your)/i,
+  /replace[-_]?me/i,
   /openssl[-_]?rand/i
 ];
+
+export function isPlaceholderSecret(value) {
+  const trimmed = String(value || '').trim();
+  if (!trimmed) return true;
+  if (WEAK_SECRETS.has(trimmed.toLowerCase())) return true;
+  return PLACEHOLDER_SECRET_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
 
 export function isDeployedEnv(currentEnv = 'development') {
   const normalized =
     String(currentEnv || '').trim().toLowerCase() || 'development';
   return normalized !== 'development' && normalized !== 'test';
+}
+
+export function validatePaymentConfig(
+  envVars = process.env,
+  currentEnv = 'development'
+) {
+  const rawProvider = String(envVars?.PAYMENT_PROVIDER || '')
+    .trim()
+    .toLowerCase();
+  const stripeSecretKey = String(envVars?.STRIPE_SECRET_KEY || '').trim();
+  const stripePublishableKey = String(
+    envVars?.STRIPE_PUBLISHABLE_KEY || ''
+  ).trim();
+  const stripeWebhookSecret = String(
+    envVars?.STRIPE_WEBHOOK_SECRET || ''
+  ).trim();
+  const deployed = isDeployedEnv(currentEnv);
+
+  const hasValidStripeSecret =
+    Boolean(stripeSecretKey) && !isPlaceholderSecret(stripeSecretKey);
+
+  const paymentProvider =
+    rawProvider || (deployed || hasValidStripeSecret ? 'stripe' : 'simulated');
+
+  if (!['simulated', 'stripe'].includes(paymentProvider)) {
+    throw new Error(
+      `Unsupported PAYMENT_PROVIDER "${paymentProvider}". Expected "simulated" or "stripe".`
+    );
+  }
+
+  if (deployed && paymentProvider === 'simulated') {
+    throw new Error(
+      'Simulated payment provider is forbidden in deployed environments (staging/production). Configure PAYMENT_PROVIDER=stripe with real Stripe keys.'
+    );
+  }
+
+  if (deployed) {
+    if (!stripeSecretKey || isPlaceholderSecret(stripeSecretKey)) {
+      throw new Error(
+        'STRIPE_SECRET_KEY is required and must not be a placeholder in deployed environments (staging/production).'
+      );
+    }
+    if (!stripeWebhookSecret || isPlaceholderSecret(stripeWebhookSecret)) {
+      throw new Error(
+        'STRIPE_WEBHOOK_SECRET is required and must not be a placeholder in deployed environments (staging/production).'
+      );
+    }
+  } else if (paymentProvider === 'stripe' && (!stripeSecretKey || isPlaceholderSecret(stripeSecretKey))) {
+    throw new Error(
+      'STRIPE_SECRET_KEY is required when PAYMENT_PROVIDER=stripe.'
+    );
+  }
+
+  return {
+    paymentProvider,
+    stripeSecretKey,
+    stripePublishableKey,
+    stripeWebhookSecret
+  };
 }
 
 export function validateProductionJwtSecret(secret) {
@@ -46,10 +114,7 @@ export function validateProductionJwtSecret(secret) {
       'JWT_SECRET must be at least 32 characters long in deployed environments (staging/production). Generate one with: openssl rand -hex 32'
     );
   }
-  if (
-    WEAK_SECRETS.has(trimmed.toLowerCase()) ||
-    PLACEHOLDER_SECRET_PATTERNS.some((pattern) => pattern.test(trimmed))
-  ) {
+  if (isPlaceholderSecret(trimmed)) {
     throw new Error(
       'JWT_SECRET uses an insecure placeholder value. Generate a strong secret with: openssl rand -hex 32'
     );
@@ -221,6 +286,48 @@ if (cookieSameSite === 'none') {
 
 const corsOrigins = buildCorsOrigins(process.env, nodeEnv);
 
+const rawPaymentProvider = String(process.env.PAYMENT_PROVIDER || '')
+  .trim()
+  .toLowerCase();
+const stripeSecretKey = String(process.env.STRIPE_SECRET_KEY || '').trim();
+const stripePublishableKey = String(
+  process.env.STRIPE_PUBLISHABLE_KEY || ''
+).trim();
+const stripeWebhookSecret = String(
+  process.env.STRIPE_WEBHOOK_SECRET || ''
+).trim();
+const paymentProvider =
+  rawPaymentProvider ||
+  (isDeployed || (stripeSecretKey && !isPlaceholderSecret(stripeSecretKey))
+    ? 'stripe'
+    : 'simulated');
+
+const rawEmailProvider = String(process.env.EMAIL_PROVIDER || '')
+  .trim()
+  .toLowerCase();
+const resendApiKey = String(process.env.RESEND_API_KEY || '').trim();
+const emailProvider =
+  rawEmailProvider ||
+  (resendApiKey && !isPlaceholderSecret(resendApiKey) ? 'resend' : 'mock');
+
+const r2AccountId = String(process.env.R2_ACCOUNT_ID || '').trim();
+const r2EndpointRaw = String(process.env.R2_ENDPOINT || '').trim();
+const r2Endpoint =
+  r2EndpointRaw ||
+  (r2AccountId && !isPlaceholderSecret(r2AccountId)
+    ? `https://${r2AccountId}.r2.cloudflarestorage.com`
+    : '');
+
+const reminderCronEnabled =
+  String(process.env.REMINDER_CRON_ENABLED ?? 'true')
+    .trim()
+    .toLowerCase() !== 'false';
+const parsedReminderInterval = Number(process.env.REMINDER_INTERVAL_MS);
+const reminderIntervalMs =
+  Number.isFinite(parsedReminderInterval) && parsedReminderInterval >= 1000
+    ? Math.floor(parsedReminderInterval)
+    : 900000;
+
 export const env = {
   host: process.env.HOST || '0.0.0.0',
   port: Number(process.env.PORT) || 4000,
@@ -237,5 +344,33 @@ export const env = {
   cookieSecure,
   rootDir: ROOT_DIR,
   serverDir: SERVER_DIR,
-  clientDistDir: path.join(ROOT_DIR, 'client', 'dist')
+  clientDistDir: path.join(ROOT_DIR, 'client', 'dist'),
+  paymentProvider,
+  stripeSecretKey,
+  stripePublishableKey,
+  stripeWebhookSecret,
+  emailProvider,
+  resendApiKey,
+  emailFrom: String(
+    process.env.EMAIL_FROM || 'Thames & Mayfair Cleaning <no-reply@example.com>'
+  ).trim(),
+  emailReplyTo: String(
+    process.env.EMAIL_REPLY_TO || 'support@example.com'
+  ).trim(),
+  r2: {
+    accountId: r2AccountId,
+    accessKeyId: String(process.env.R2_ACCESS_KEY_ID || '').trim(),
+    secretAccessKey: String(process.env.R2_SECRET_ACCESS_KEY || '').trim(),
+    bucket: String(process.env.R2_BUCKET || '').trim(),
+    endpoint: r2Endpoint,
+    backupPrefix: String(process.env.R2_BACKUP_PREFIX || 'backups')
+      .trim()
+      .replace(/^\/+|\/+$/g, ''),
+    retentionDays: Math.max(
+      1,
+      Number(process.env.BACKUP_RETENTION_DAYS) || 30
+    )
+  },
+  reminderCronEnabled,
+  reminderIntervalMs
 };

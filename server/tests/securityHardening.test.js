@@ -23,6 +23,10 @@ import {
 import { detectImageFormat } from '../src/middleware/upload.js';
 import { sanitizeSpreadsheetCell } from '../src/services/exportService.js';
 import { signUploadUrl } from '../src/utils/uploadUrls.js';
+import {
+  clearCapturedTestEmails,
+  getCapturedTestEmails
+} from '../src/services/emailService.js';
 
 const TINY_PNG_BUFFER = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -184,11 +188,31 @@ async function loginAs(app, email, password = 'LondonClean2026!') {
   };
 }
 
+async function requestGuestClaimOtpCode(app, token, referenceCode, email) {
+  const beforeCount = getCapturedTestEmails().length;
+  const otpReqRes = await request(app)
+    .post('/api/auth/claim-guest/request-otp')
+    .set('Authorization', `Bearer ${token}`)
+    .send({
+      referenceCode,
+      ...(email ? { email } : {})
+    });
+  expect(otpReqRes.status).toBe(200);
+
+  const captured = getCapturedTestEmails().slice(beforeCount);
+  const otpEmail = captured.find((e) => e.type === 'guest_claim_otp');
+  expect(otpEmail).toBeTruthy();
+  const match = otpEmail.text.match(/\b(\d{6})\b/);
+  expect(match).toBeTruthy();
+  return match[1];
+}
+
 describe('Phase 2 Security Hardening (SEC-1, SEC-2, SEC-4, SEC-6, SEC-7, SEC-8, SEC-9)', () => {
   let app;
   let uploadsBefore;
 
   beforeEach(() => {
+    clearCapturedTestEmails();
     uploadsBefore = new Set(fs.readdirSync(env.uploadsDir));
     initDb(':memory:');
     runSeed();
@@ -196,6 +220,7 @@ describe('Phase 2 Security Hardening (SEC-1, SEC-2, SEC-4, SEC-6, SEC-7, SEC-8, 
   });
 
   afterEach(() => {
+    clearCapturedTestEmails();
     closeDb();
     const currentUploads = fs.readdirSync(env.uploadsDir);
     for (const file of currentUploads) {
@@ -594,10 +619,17 @@ describe('Phase 2 Security Hardening (SEC-1, SEC-2, SEC-4, SEC-6, SEC-7, SEC-8, 
       });
       expect(regRes.status).toBe(201);
 
+      const claimOtp = await requestGuestClaimOtpCode(
+        app,
+        regRes.body.token,
+        refCode,
+        guestEmail
+      );
+
       const claimRes = await request(app)
         .post('/api/auth/claim-guest')
         .set('Authorization', `Bearer ${regRes.body.token}`)
-        .send({ referenceCode: refCode, email: guestEmail });
+        .send({ referenceCode: refCode, email: guestEmail, otp: claimOtp });
       expect(claimRes.status).toBe(200);
       expect(claimRes.body.claimedCount).toBe(1);
 
@@ -671,12 +703,27 @@ describe('Phase 2 Security Hardening (SEC-1, SEC-2, SEC-4, SEC-6, SEC-7, SEC-8, 
       expect(crossEmailRes.body.error.code).toBe('FORBIDDEN');
 
       // Cross-email attempt omitting email cannot hijack Charlotte's booking either
-      const silentHijackRes = await request(app)
+      const missingOtpHijackRes = await request(app)
         .post('/api/auth/claim-guest')
         .set('Authorization', `Bearer ${oliverAuth.token}`)
         .send({ referenceCode: 'TMC-2026-1008' });
-      expect(silentHijackRes.status).toBe(200);
-      expect(silentHijackRes.body.claimedCount).toBe(0);
+      expect(missingOtpHijackRes.status).toBe(400);
+      expect(missingOtpHijackRes.body.error.code).toBe('OTP_REQUIRED');
+
+      const emailsBeforeHijack = getCapturedTestEmails().length;
+      const otpHijackReqRes = await request(app)
+        .post('/api/auth/claim-guest/request-otp')
+        .set('Authorization', `Bearer ${oliverAuth.token}`)
+        .send({ referenceCode: 'TMC-2026-1008' });
+      expect(otpHijackReqRes.status).toBe(200);
+      expect(getCapturedTestEmails().slice(emailsBeforeHijack)).toHaveLength(0);
+
+      const silentHijackRes = await request(app)
+        .post('/api/auth/claim-guest')
+        .set('Authorization', `Bearer ${oliverAuth.token}`)
+        .send({ referenceCode: 'TMC-2026-1008', otp: '000000' });
+      expect(silentHijackRes.status).toBe(400);
+      expect(silentHijackRes.body.error.code).toBe('INVALID_OR_EXPIRED_OTP');
 
       const stillGuest = bookingModel.findBookingByReference('TMC-2026-1008');
       expect(stillGuest.is_guest).toBe(1);
@@ -1294,13 +1341,20 @@ describe('Phase 2 Security Hardening (SEC-1, SEC-2, SEC-4, SEC-6, SEC-7, SEC-8, 
       });
       expect(regRes.status).toBe(201);
 
-      // 2. auth.claim_guest
+      // 2. auth.claim_guest (with enforced 2-step guest_claim_otp)
+      const auditClaimOtp = await requestGuestClaimOtpCode(
+        app,
+        regRes.body.token,
+        'TMC-2026-1008',
+        'charlotte.hughes@example.co.uk'
+      );
       const claimRes = await request(app)
         .post('/api/auth/claim-guest')
         .set('Authorization', `Bearer ${regRes.body.token}`)
         .send({
           referenceCode: 'TMC-2026-1008',
-          email: 'charlotte.hughes@example.co.uk'
+          email: 'charlotte.hughes@example.co.uk',
+          otp: auditClaimOtp
         });
       expect(claimRes.status).toBe(200);
 

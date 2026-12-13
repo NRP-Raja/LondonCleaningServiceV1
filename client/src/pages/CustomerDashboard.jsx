@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import {
   AlertCircle,
   Calendar,
@@ -19,10 +19,12 @@ import {
 } from 'lucide-react';
 import {
   api,
+  claimGuestBookings,
   formatDate,
   formatDateTime,
   formatGBP,
   getLondonDateDaysAhead,
+  requestGuestClaimOtp,
   resolveAssetUrl
 } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
@@ -80,6 +82,7 @@ function formatEventLabel(event) {
 
 export default function CustomerDashboard() {
   const { user } = useAuth();
+  const location = useLocation();
 
   const [bookingsData, setBookingsData] = useState({
     upcoming: [],
@@ -109,10 +112,14 @@ export default function CustomerDashboard() {
   const [rescheduleError, setRescheduleError] = useState('');
   const [rescheduling, setRescheduling] = useState(false);
 
-  // Claim Guest Booking Modal
+  // Claim Guest Booking Modal (2-step OTP flow)
   const [showClaimModal, setShowClaimModal] = useState(false);
+  const [claimStep, setClaimStep] = useState(1);
   const [claimRef, setClaimRef] = useState('');
+  const [claimOtp, setClaimOtp] = useState('');
   const [claimError, setClaimError] = useState('');
+  const [claimInfo, setClaimInfo] = useState('');
+  const [sendingClaimOtp, setSendingClaimOtp] = useState(false);
   const [claiming, setClaiming] = useState(false);
 
   // Photo Lightbox
@@ -137,6 +144,18 @@ export default function CustomerDashboard() {
   useEffect(() => {
     loadBookings();
   }, [loadBookings]);
+
+  useEffect(() => {
+    const prefilledRef = String(location.state?.openClaimRef || '').trim();
+    if (prefilledRef) {
+      setClaimRef(prefilledRef);
+      setClaimStep(1);
+      setClaimOtp('');
+      setClaimError('');
+      setClaimInfo('');
+      setShowClaimModal(true);
+    }
+  }, [location.state]);
 
   const stats = useMemo(() => {
     const completedCount = bookingsData.bookings.filter(
@@ -248,19 +267,62 @@ export default function CustomerDashboard() {
     }
   }
 
-  async function handleClaimGuest(e) {
-    e.preventDefault();
+  function openClaimModal() {
+    setClaimStep(1);
+    setClaimOtp('');
     setClaimError('');
-    const cleanRef = claimRef.trim();
+    setClaimInfo('');
+    setShowClaimModal(true);
+  }
+
+  async function handleSendClaimOtp(e) {
+    if (e) e.preventDefault();
+    setClaimError('');
+    setClaimInfo('');
+
+    const cleanRef = claimRef.trim().toUpperCase();
     if (!cleanRef) {
       setClaimError('Please enter your guest booking reference code.');
       return;
     }
+
+    setSendingClaimOtp(true);
+    try {
+      await requestGuestClaimOtp(cleanRef);
+      setClaimRef(cleanRef);
+      setClaimOtp('');
+      setClaimStep(2);
+      setClaimInfo(
+        'If an unclaimed guest booking matches that reference code and your account email, a 6-digit verification code has been sent.'
+      );
+    } catch (err) {
+      setClaimError(err.message || 'Unable to send verification code.');
+    } finally {
+      setSendingClaimOtp(false);
+    }
+  }
+
+  async function handleClaimGuest(e) {
+    e.preventDefault();
+    setClaimError('');
+    const cleanRef = claimRef.trim().toUpperCase();
+    const cleanOtp = claimOtp.trim();
+
+    if (!cleanRef) {
+      setClaimError('Please enter your guest booking reference code.');
+      return;
+    }
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      setClaimError('Please enter the 6-digit verification code from your email.');
+      return;
+    }
+
     setClaiming(true);
     try {
-      const res = await api.post('/api/auth/claim-guest', {
-        reference_code: cleanRef,
-        email: user?.email
+      const res = await claimGuestBookings({
+        referenceCode: cleanRef,
+        email: user?.email,
+        otp: cleanOtp
       });
       if (!res?.claimedCount) {
         setClaimError(
@@ -269,13 +331,16 @@ export default function CustomerDashboard() {
         return;
       }
       setShowClaimModal(false);
+      setClaimStep(1);
       setClaimRef('');
+      setClaimOtp('');
+      setClaimInfo('');
       setBanner(
         `Linked ${res.claimedCount} guest booking to your customer dashboard.`
       );
       await loadBookings();
     } catch (err) {
-      setClaimError(err.message || 'Unable to claim guest booking.');
+      setClaimError(err.message || 'Unable to verify code and claim guest booking.');
     } finally {
       setClaiming(false);
     }
@@ -317,10 +382,7 @@ export default function CustomerDashboard() {
               id="customer-open-claim-btn"
               type="button"
               className="btn btn-secondary"
-              onClick={() => {
-                setClaimError('');
-                setShowClaimModal(true);
-              }}
+              onClick={openClaimModal}
             >
               <UserPlus size={15} aria-hidden="true" />
               <span>Claim Guest Ref</span>
@@ -677,8 +739,9 @@ export default function CustomerDashboard() {
                     >
                       <CreditCard size={14} />
                       <span>
-                        {booking.card_brand || 'Card'} ••••{' '}
-                        {booking.card_last4 || '4242'}
+                        {booking.card_last4
+                          ? `${booking.card_brand || 'Card'} •••• ${booking.card_last4}`
+                          : booking.card_brand || 'Stripe Checkout'}
                       </span>
                     </span>
 
@@ -1003,17 +1066,23 @@ export default function CustomerDashboard() {
         </div>
       )}
 
-      {/* Claim Guest Booking Modal */}
+      {/* Claim Guest Booking Modal (2-Step OTP) */}
       {showClaimModal && (
         <div
           className="modal-backdrop"
           role="dialog"
           aria-modal="true"
           aria-labelledby="claim-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowClaimModal(false);
+          }}
         >
-          <div className="modal-panel">
+          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h3 id="claim-modal-title">Claim Guest Booking</h3>
+              <div>
+                <span className="eyebrow-brass">Step {claimStep} of 2</span>
+                <h3 id="claim-modal-title">Claim Guest Booking</h3>
+              </div>
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
@@ -1023,72 +1092,162 @@ export default function CustomerDashboard() {
                 <X size={18} />
               </button>
             </div>
-            <form onSubmit={handleClaimGuest}>
-              <div className="modal-body stack-md">
-                {claimError && (
-                  <div className="alert alert-error" role="alert">
-                    <AlertCircle size={17} />
-                    <span>{claimError}</span>
+
+            {claimStep === 1 ? (
+              <form onSubmit={handleSendClaimOtp}>
+                <div className="modal-body stack-md">
+                  {claimError && (
+                    <div className="alert alert-error" role="alert">
+                      <AlertCircle size={17} />
+                      <span>{claimError}</span>
+                    </div>
+                  )}
+
+                  <p className="text-sage" style={{ fontSize: '0.9rem' }}>
+                    Enter the reference code of a guest booking (e.g.{' '}
+                    <strong>TMC-2026-1008</strong>) placed with{' '}
+                    <strong>{user?.email}</strong>. We will send a 6-digit
+                    verification code to confirm ownership.
+                  </p>
+
+                  <div className="field">
+                    <label className="label" htmlFor="claim-modal-ref">
+                      Booking Reference Code
+                    </label>
+                    <input
+                      id="claim-modal-ref"
+                      type="text"
+                      className="input"
+                      placeholder="TMC-2026-1008"
+                      value={claimRef}
+                      onChange={(e) => setClaimRef(e.target.value)}
+                      required
+                    />
                   </div>
-                )}
 
-                <p className="text-sage" style={{ fontSize: '0.9rem' }}>
-                  Enter the reference code of a guest booking (e.g.{' '}
-                  <strong>TMC-2026-1008</strong>) created with{' '}
-                  <strong>{user?.email}</strong> to link it to your customer
-                  account.
-                </p>
-
-                <div className="field">
-                  <label className="label" htmlFor="claim-modal-ref">
-                    Booking Reference Code
-                  </label>
-                  <input
-                    id="claim-modal-ref"
-                    type="text"
-                    className="input"
-                    placeholder="TMC-2026-1008"
-                    value={claimRef}
-                    onChange={(e) => setClaimRef(e.target.value)}
-                    required
-                  />
+                  <div className="field">
+                    <label className="label" htmlFor="claim-modal-email">
+                      Account Email (Must Match Guest Booking)
+                    </label>
+                    <input
+                      id="claim-modal-email"
+                      type="email"
+                      className="input"
+                      value={user?.email || ''}
+                      readOnly
+                      aria-readonly="true"
+                    />
+                    <span className="text-muted" style={{ fontSize: '0.78rem' }}>
+                      Only guest bookings placed with your registered email address can be claimed.
+                    </span>
+                  </div>
                 </div>
-
-                <div className="field">
-                  <label className="label" htmlFor="claim-modal-email">
-                    Account Email (Must Match Guest Booking)
-                  </label>
-                  <input
-                    id="claim-modal-email"
-                    type="email"
-                    className="input"
-                    value={user?.email || ''}
-                    readOnly
-                    aria-readonly="true"
-                  />
-                  <span className="text-muted" style={{ fontSize: '0.78rem' }}>
-                    Only guest bookings placed with your registered email address can be claimed.
-                  </span>
+                <div className="modal-footer">
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => setShowClaimModal(false)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    id="claim-send-otp-btn"
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={sendingClaimOtp || !claimRef.trim()}
+                  >
+                    {sendingClaimOtp ? 'Sending Code...' : 'Send Verification Code'}
+                  </button>
                 </div>
-              </div>
-              <div className="modal-footer">
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => setShowClaimModal(false)}
-                >
-                  Cancel
-                </button>
-                <button
-                  id="claim-modal-submit"
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={claiming || !claimRef.trim()}
-                >
-                  {claiming ? 'Linking...' : 'Claim Booking'}
-                </button>
-              </div>
-            </form>
+              </form>
+            ) : (
+              <form onSubmit={handleClaimGuest}>
+                <div className="modal-body stack-md">
+                  {claimError && (
+                    <div className="alert alert-error" role="alert">
+                      <AlertCircle size={17} />
+                      <span>{claimError}</span>
+                    </div>
+                  )}
+
+                  {claimInfo && (
+                    <div className="alert alert-info" role="status">
+                      <CheckCircle2 size={17} style={{ flexShrink: 0, marginTop: 2 }} />
+                      <span>{claimInfo}</span>
+                    </div>
+                  )}
+
+                  <div className="cluster-between">
+                    <span className="text-sage" style={{ fontSize: '0.88rem' }}>
+                      Claiming reference: <strong>{claimRef}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => {
+                        setClaimStep(1);
+                        setClaimError('');
+                        setClaimInfo('');
+                      }}
+                    >
+                      Change Reference
+                    </button>
+                  </div>
+
+                  <div className="field">
+                    <label className="label" htmlFor="claim-modal-otp">
+                      6-Digit Verification Code
+                    </label>
+                    <input
+                      id="claim-modal-otp"
+                      type="text"
+                      inputMode="numeric"
+                      pattern="\d{6}"
+                      maxLength={6}
+                      className="input tabular-nums"
+                      placeholder="123456"
+                      value={claimOtp}
+                      onChange={(e) =>
+                        setClaimOtp(e.target.value.replace(/\D/g, '').slice(0, 6))
+                      }
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <button
+                      id="claim-resend-otp-btn"
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => handleSendClaimOtp()}
+                      disabled={sendingClaimOtp || claiming}
+                    >
+                      {sendingClaimOtp ? 'Sending...' : 'Resend Code'}
+                    </button>
+                  </div>
+                </div>
+                <div className="modal-footer">
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => {
+                      setClaimStep(1);
+                      setClaimError('');
+                    }}
+                  >
+                    Back
+                  </button>
+                  <button
+                    id="claim-modal-submit"
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={claiming || claimOtp.trim().length !== 6}
+                  >
+                    {claiming ? 'Verifying...' : 'Verify & Claim Booking'}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}

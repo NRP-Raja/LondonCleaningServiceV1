@@ -39,6 +39,12 @@ function notifyUnauthorized(path, error) {
   if (AUTH_401_IGNORED_PATHS.has(pathname)) {
     return;
   }
+  if (
+    pathname === '/api/auth/change-password' &&
+    error?.code === 'INVALID_CREDENTIALS'
+  ) {
+    return;
+  }
   for (const listener of unauthorizedListeners) {
     try {
       listener(error, pathname);
@@ -86,6 +92,13 @@ async function parseErrorResponse(res) {
   err.status = res.status;
   err.code = payload?.error?.code || 'REQUEST_FAILED';
   err.details = payload?.error?.details ?? null;
+  const retryAfterHeader = res.headers.get('Retry-After');
+  if (retryAfterHeader) {
+    const parsedRetry = Number.parseInt(retryAfterHeader, 10);
+    if (Number.isFinite(parsedRetry)) {
+      err.retryAfterSeconds = parsedRetry;
+    }
+  }
   return err;
 }
 
@@ -190,6 +203,53 @@ export const api = {
     URL.revokeObjectURL(objectUrl);
   }
 };
+
+export function forgotPassword(email) {
+  return api.post('/api/auth/forgot-password', { email });
+}
+
+export function resetPassword({ token, password }) {
+  return api.post('/api/auth/reset-password', { token, password });
+}
+
+export function changePassword({ currentPassword, newPassword }) {
+  return api.post('/api/auth/change-password', {
+    currentPassword,
+    newPassword
+  });
+}
+
+export function requestEmailVerification() {
+  return api.post('/api/auth/verify-email/request');
+}
+
+export function confirmEmailVerification(otp) {
+  return api.post('/api/auth/verify-email/confirm', { otp });
+}
+
+export function requestGuestClaimOtp(referenceCode) {
+  return api.post('/api/auth/claim-guest/request-otp', {
+    reference_code: referenceCode
+  });
+}
+
+export function claimGuestBookings({ referenceCode, email, otp }) {
+  return api.post('/api/auth/claim-guest', {
+    reference_code: referenceCode,
+    ...(email ? { email } : {}),
+    otp
+  });
+}
+
+export function getCheckoutStatus(sessionId) {
+  return api.get('/api/public/bookings/checkout-status', {
+    session_id: sessionId
+  });
+}
+
+export function reconcilePayments(options = {}) {
+  return api.post('/api/manager/payments/reconcile', options);
+}
 
 const gbpFormatter = new Intl.NumberFormat('en-GB', {
   style: 'currency',

@@ -50,6 +50,10 @@ export function AuthProvider({ children }) {
     }
   }, []);
 
+  const updateUser = useCallback((nextUser) => {
+    setUser(nextUser ?? null);
+  }, []);
+
   return (
     <AuthContext.Provider
       value={{
@@ -58,7 +62,8 @@ export function AuthProvider({ children }) {
         login,
         register,
         logout,
-        refreshUser
+        refreshUser,
+        updateUser
       }}
     >
       {children}

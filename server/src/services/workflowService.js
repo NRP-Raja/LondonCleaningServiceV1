@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import { queryGet, withTransaction } from '../config/db.js';
+import { env } from '../config/env.js';
 import {
   AppError,
   isValidUkPostcode,
@@ -193,11 +195,12 @@ function parseCardExpiry(payload) {
   return { expiryMonth, expiryYear };
 }
 
-export function createAndPayBooking({
+export async function createAndPayBooking({
   customerUser = null,
   payload = {},
   idempotencyKey = null,
-  idempotencyScope = null
+  idempotencyScope = null,
+  clientBaseUrl = null
 }) {
   const normalizedKey = idempotencyModel.normalizeIdempotencyKey(idempotencyKey);
   const scope =
@@ -300,6 +303,7 @@ export function createAndPayBooking({
     payload.cleaningInstructions ?? payload.cleaning_instructions ?? ''
   ).trim();
 
+  const paymentMode = paymentService.getPaymentMode();
   const cardNumber =
     payload.cardNumber ?? payload.card_number ?? payload.card?.number;
   const { expiryMonth, expiryYear } = parseCardExpiry(payload);
@@ -307,6 +311,7 @@ export function createAndPayBooking({
 
   const requestHash = normalizedKey
     ? idempotencyModel.computeRequestHash({
+        paymentMode,
         customerId: customerUser ? customerUser.id : null,
         serviceId: quote.service.id,
         bedrooms: quote.bedrooms,
@@ -323,13 +328,170 @@ export function createAndPayBooking({
         guestName,
         guestEmail,
         guestPhone,
-        cardNumber,
-        expiryMonth: expiryMonth !== undefined ? Number(expiryMonth) : null,
-        expiryYear: expiryYear !== undefined ? Number(expiryYear) : null
+        ...(paymentMode === 'simulated'
+          ? {
+              cardNumber,
+              expiryMonth: expiryMonth !== undefined ? Number(expiryMonth) : null,
+              expiryYear: expiryYear !== undefined ? Number(expiryYear) : null
+            }
+          : {})
       })
     : null;
 
-  const txResult = withTransaction(() => {
+  if (paymentMode === 'simulated') {
+    const txResult = withTransaction(() => {
+      if (normalizedKey) {
+        const existing = idempotencyModel.findValidIdempotencyRecord(
+          scope,
+          normalizedKey
+        );
+        if (existing) {
+          if (existing.request_hash !== requestHash) {
+            throw new AppError(
+              409,
+              'IDEMPOTENCY_KEY_CONFLICT',
+              'This Idempotency-Key was already used with a different booking payload.'
+            );
+          }
+          return {
+            replayed: true,
+            statusCode: existing.status_code,
+            responseBody: existing.response_body
+          };
+        }
+      }
+
+      const pendingBooking = bookingModel.createBooking({
+        customerId: customerUser ? customerUser.id : null,
+        isGuest: isGuest ? 1 : 0,
+        guestName,
+        guestEmail,
+        guestPhone,
+        serviceId: quote.service.id,
+        status: 'pending',
+        bedrooms: quote.bedrooms,
+        bathrooms: quote.bathrooms,
+        squareFootage: quote.squareFootage,
+        addonsJson: JSON.stringify(quote.addons),
+        addressLine1,
+        addressLine2,
+        city,
+        postcode,
+        scheduledDate,
+        scheduledTime,
+        estimatedDurationMins: quote.estimatedDurationMins,
+        cleaningInstructions,
+        subtotalPence: quote.subtotalPence,
+        vatPence: quote.vatPence,
+        totalPricePence: quote.totalPricePence
+      });
+
+      const intent = paymentService.createPaymentIntent({
+        amountPence: quote.totalPricePence,
+        currency: 'GBP',
+        cardNumber,
+        expiryMonth,
+        expiryYear,
+        cvc
+      });
+
+      const createdPayment = paymentModel.createPayment({
+        bookingId: pendingBooking.id,
+        provider: intent.provider,
+        providerPaymentId: intent.providerPaymentId,
+        amountPence: intent.amountPence,
+        currency: intent.currency,
+        status: intent.status,
+        cardBrand: intent.cardBrand,
+        cardLast4: intent.cardLast4,
+        settledAt: new Date().toISOString()
+      });
+
+      const confirmedBooking = bookingModel.updateBooking(
+        pendingBooking.id,
+        { status: 'confirmed' },
+        { expectedVersion: pendingBooking.version, expectedStatus: 'pending' }
+      );
+
+      const actorRole = customerUser ? customerUser.role : 'guest';
+      const actorUserId = customerUser ? customerUser.id : null;
+
+      bookingModel.addBookingEvent({
+        bookingId: pendingBooking.id,
+        actorUserId,
+        actorRole,
+        eventType: 'booking_created',
+        fromStatus: null,
+        toStatus: 'pending',
+        metadata: {
+          reference_code: pendingBooking.reference_code,
+          total_price_pence: quote.totalPricePence
+        }
+      });
+
+      bookingModel.addBookingEvent({
+        bookingId: pendingBooking.id,
+        actorUserId,
+        actorRole,
+        eventType: 'payment_confirmed',
+        fromStatus: 'pending',
+        toStatus: 'confirmed',
+        metadata: {
+          provider_payment_id: createdPayment.provider_payment_id,
+          amount_pence: createdPayment.amount_pence,
+          card_last4: createdPayment.card_last4
+        }
+      });
+
+      const responseBody = {
+        booking: bookingModel.toCustomerBookingView(confirmedBooking),
+        payment: createdPayment
+      };
+
+      if (normalizedKey) {
+        idempotencyModel.saveIdempotencyRecord({
+          scope,
+          key: normalizedKey,
+          requestHash,
+          statusCode: 201,
+          responseBody
+        });
+      }
+
+      return {
+        replayed: false,
+        statusCode: 201,
+        booking: confirmedBooking,
+        payment: createdPayment,
+        responseBody
+      };
+    });
+
+    if (txResult.replayed) {
+      return {
+        booking: txResult.responseBody?.booking ?? null,
+        payment: txResult.responseBody?.payment ?? null,
+        statusCode: txResult.statusCode,
+        responseBody: txResult.responseBody,
+        replayed: true
+      };
+    }
+
+    notificationService.notifyBookingConfirmed(txResult.booking, txResult.payment);
+    notificationService.notifyManagersNewBooking(txResult.booking);
+
+    return {
+      booking: txResult.booking,
+      payment: txResult.payment,
+      statusCode: txResult.statusCode,
+      responseBody: txResult.responseBody,
+      replayed: false
+    };
+  }
+
+  // Stripe Checkout mode:
+  // tx1 creates pending booking + pending payment -> external Stripe API call -> tx2 saves session ID
+  const tx1Result = withTransaction(() => {
     if (normalizedKey) {
       const existing = idempotencyModel.findValidIdempotencyRecord(
         scope,
@@ -376,35 +538,21 @@ export function createAndPayBooking({
       totalPricePence: quote.totalPricePence
     });
 
-    const intent = paymentService.createPaymentIntent({
+    const pendingPaymentId = `stripe_pending_${pendingBooking.reference_code}_${crypto
+      .randomBytes(6)
+      .toString('hex')}`;
+    const pendingPayment = paymentModel.createPayment({
+      bookingId: pendingBooking.id,
+      provider: 'stripe',
+      providerPaymentId: pendingPaymentId,
+      paymentIntentStatus: 'requires_payment_method',
       amountPence: quote.totalPricePence,
       currency: 'GBP',
-      cardNumber,
-      expiryMonth,
-      expiryYear,
-      cvc
+      status: 'pending'
     });
-
-    const createdPayment = paymentModel.createPayment({
-      bookingId: pendingBooking.id,
-      provider: intent.provider,
-      providerPaymentId: intent.providerPaymentId,
-      amountPence: intent.amountPence,
-      currency: intent.currency,
-      status: intent.status,
-      cardBrand: intent.cardBrand,
-      cardLast4: intent.cardLast4
-    });
-
-    const confirmedBooking = bookingModel.updateBooking(
-      pendingBooking.id,
-      { status: 'confirmed' },
-      { expectedVersion: pendingBooking.version, expectedStatus: 'pending' }
-    );
 
     const actorRole = customerUser ? customerUser.role : 'guest';
     const actorUserId = customerUser ? customerUser.id : null;
-
     bookingModel.addBookingEvent({
       bookingId: pendingBooking.id,
       actorUserId,
@@ -414,27 +562,100 @@ export function createAndPayBooking({
       toStatus: 'pending',
       metadata: {
         reference_code: pendingBooking.reference_code,
-        total_price_pence: quote.totalPricePence
+        total_price_pence: quote.totalPricePence,
+        payment_mode: 'stripe'
       }
     });
 
-    bookingModel.addBookingEvent({
-      bookingId: pendingBooking.id,
-      actorUserId,
-      actorRole,
-      eventType: 'payment_confirmed',
-      fromStatus: 'pending',
-      toStatus: 'confirmed',
-      metadata: {
-        provider_payment_id: createdPayment.provider_payment_id,
-        amount_pence: createdPayment.amount_pence,
-        card_last4: createdPayment.card_last4
+    return {
+      replayed: false,
+      pendingBooking,
+      pendingPayment
+    };
+  });
+
+  if (tx1Result.replayed) {
+    return {
+      booking: tx1Result.responseBody?.booking ?? null,
+      payment: tx1Result.responseBody?.payment ?? null,
+      checkoutUrl: tx1Result.responseBody?.checkoutUrl ?? null,
+      checkoutSessionId: tx1Result.responseBody?.checkoutSessionId ?? null,
+      requiresPaymentRedirect: Boolean(
+        tx1Result.responseBody?.requiresPaymentRedirect
+      ),
+      statusCode: tx1Result.statusCode,
+      responseBody: tx1Result.responseBody,
+      replayed: true
+    };
+  }
+
+  const resolvedClientBase = String(
+    process.env.CLIENT_URL || clientBaseUrl || env.clientUrl || 'http://localhost:5173'
+  )
+    .split(',')[0]
+    .trim()
+    .replace(/\/+$/, '');
+  const successUrl = `${resolvedClientBase}/book?checkout=success&session_id={CHECKOUT_SESSION_ID}`;
+  const cancelUrl = `${resolvedClientBase}/book?checkout=cancelled`;
+
+  let session;
+  try {
+    session = await paymentService.createCheckoutSession({
+      booking: tx1Result.pendingBooking,
+      amountPence: quote.totalPricePence,
+      currency: 'gbp',
+      customerEmail: customerUser ? customerUser.email : guestEmail,
+      successUrl,
+      cancelUrl,
+      idempotencyKey: normalizedKey
+        ? `checkout_${scope}_${normalizedKey}`
+        : `checkout_booking_${tx1Result.pendingBooking.id}`
+    });
+  } catch (err) {
+    withTransaction(() => {
+      const latest = paymentModel.findPaymentById(tx1Result.pendingPayment.id);
+      if (latest && latest.status === 'pending') {
+        paymentModel.updatePayment(
+          latest.id,
+          {
+            status: 'failed',
+            payment_intent_status: 'checkout_session_failed'
+          },
+          { expectedVersion: latest.version }
+        );
       }
     });
+    throw err;
+  }
+
+  const tx2Result = withTransaction(() => {
+    const latestPayment = paymentModel.findPaymentById(tx1Result.pendingPayment.id);
+    const paymentUpdate = {
+      provider_checkout_session_id: session.checkoutSessionId
+    };
+    if (latestPayment.status === 'pending') {
+      paymentUpdate.payment_intent_status = session.paymentIntentStatus || 'unpaid';
+    }
+    if (
+      session.paymentIntentId &&
+      String(latestPayment.provider_payment_id || '').startsWith('stripe_pending_')
+    ) {
+      paymentUpdate.provider_payment_id = session.paymentIntentId;
+    }
+
+    const updatedPayment = paymentModel.updatePayment(
+      latestPayment.id,
+      paymentUpdate,
+      { expectedVersion: latestPayment.version }
+    );
+    const latestBooking = bookingModel.findBookingById(tx1Result.pendingBooking.id);
 
     const responseBody = {
-      booking: bookingModel.toCustomerBookingView(confirmedBooking),
-      payment: createdPayment
+      booking: bookingModel.toCustomerBookingView(latestBooking),
+      payment: updatedPayment,
+      checkoutUrl: session.checkoutUrl,
+      checkoutSessionId: session.checkoutSessionId,
+      requiresPaymentRedirect: true
     };
 
     if (normalizedKey) {
@@ -448,32 +669,18 @@ export function createAndPayBooking({
     }
 
     return {
-      replayed: false,
       statusCode: 201,
-      booking: confirmedBooking,
-      payment: createdPayment,
+      booking: latestBooking,
+      payment: updatedPayment,
+      checkoutUrl: session.checkoutUrl,
+      checkoutSessionId: session.checkoutSessionId,
+      requiresPaymentRedirect: true,
       responseBody
     };
   });
 
-  if (txResult.replayed) {
-    return {
-      booking: txResult.responseBody?.booking ?? null,
-      payment: txResult.responseBody?.payment ?? null,
-      statusCode: txResult.statusCode,
-      responseBody: txResult.responseBody,
-      replayed: true
-    };
-  }
-
-  notificationService.notifyBookingConfirmed(txResult.booking, txResult.payment);
-  notificationService.notifyManagersNewBooking(txResult.booking);
-
   return {
-    booking: txResult.booking,
-    payment: txResult.payment,
-    statusCode: txResult.statusCode,
-    responseBody: txResult.responseBody,
+    ...tx2Result,
     replayed: false
   };
 }
@@ -978,7 +1185,163 @@ export function advanceJobStatus({
   return txResult.savedBooking;
 }
 
-export function cancelBooking({
+function commitCancellationInTx({
+  booking,
+  payment,
+  verifiedRole,
+  cleanReason,
+  refundPercent,
+  refundOutput = null,
+  usedManagerOverride,
+  actorUser,
+  normalizedKey,
+  scope,
+  requestHash,
+  formatResponse,
+  expectedBookingVersion,
+  expectedPaymentVersion,
+  expectedRefundedAmountPence
+}) {
+  const fromStatus = booking.status;
+  const beforeBooking = buildSafeBookingSnapshot(booking);
+  const beforePayment = buildSafePaymentSnapshot(payment);
+  let txRefund = null;
+
+  if (refundOutput && payment) {
+    const existingRefund = paymentModel.findRefundByProviderRefundId(
+      refundOutput.providerRefundId
+    );
+
+    const updatedPayment = paymentModel.updatePayment(
+      payment.id,
+      {
+        status: refundOutput.status,
+        refunded_amount_pence: refundOutput.refundedAmountPence,
+        refund_reason: refundOutput.refundReason,
+        refunded_at: refundOutput.refundedAt
+      },
+      {
+        expectedVersion: expectedPaymentVersion ?? payment.version,
+        expectedRefundedAmountPence:
+          expectedRefundedAmountPence ?? payment.refunded_amount_pence ?? 0
+      }
+    );
+
+    const refundRecord =
+      existingRefund ||
+      paymentModel.createRefundRecord({
+        paymentId: payment.id,
+        bookingId: booking.id,
+        providerRefundId: refundOutput.providerRefundId,
+        amountPence: refundOutput.refundIncrementPence,
+        currency: payment.currency || 'GBP',
+        reason: refundOutput.refundReason,
+        actorUserId: actorUser?.id ?? null,
+        actorRole: verifiedRole,
+        idempotencyKey: normalizedKey
+      });
+
+    txRefund = {
+      ...refundOutput,
+      refundId: refundRecord.id,
+      refundPercent,
+      payment: updatedPayment
+    };
+  }
+
+  const updatedBooking = bookingModel.updateBooking(
+    booking.id,
+    {
+      status: 'cancelled',
+      cancellation_reason: cleanReason || `Cancelled by ${verifiedRole}`,
+      cancelled_at: getSqliteNow()
+    },
+    {
+      expectedVersion: expectedBookingVersion ?? booking.version,
+      expectedStatus: booking.status
+    }
+  );
+
+  assignmentModel.deactivateActiveAssignment(booking.id, 'booking_cancelled');
+
+  if (booking.cleaner_id) {
+    reconcileCleanerAvailabilityAfterLeavingActiveJob(
+      booking.cleaner_id,
+      booking.id
+    );
+  }
+
+  bookingModel.addBookingEvent({
+    bookingId: booking.id,
+    actorUserId: actorUser?.id ?? null,
+    actorRole: verifiedRole,
+    eventType: 'booking_cancelled',
+    fromStatus,
+    toStatus: 'cancelled',
+    metadata: {
+      reason: cleanReason || null,
+      refund_percent: refundPercent,
+      refund_amount_pence: txRefund?.refundIncrementPence ?? 0,
+      provider_refund_id: txRefund?.providerRefundId ?? null,
+      override_refund_percent: usedManagerOverride ? refundPercent : null
+    }
+  });
+
+  auditModel.recordAuditLog({
+    actorUserId: actorUser?.id ?? null,
+    actorRole: verifiedRole,
+    action: usedManagerOverride
+      ? 'booking.cancel_override_refund'
+      : 'booking.cancel',
+    targetType: 'booking',
+    targetId: booking.id,
+    beforeState: {
+      booking: beforeBooking,
+      payment: beforePayment
+    },
+    afterState: {
+      booking: buildSafeBookingSnapshot(updatedBooking),
+      payment: txRefund?.payment
+        ? buildSafePaymentSnapshot(txRefund.payment)
+        : beforePayment
+    },
+    reason: cleanReason || null,
+    metadata: {
+      reference_code: booking.reference_code,
+      refund_percent: refundPercent,
+      refund_amount_pence: txRefund?.refundIncrementPence ?? 0,
+      provider_refund_id: txRefund?.providerRefundId ?? null,
+      override_refund_percent: usedManagerOverride ? refundPercent : null
+    }
+  });
+
+  const finalBooking = bookingModel.findBookingById(booking.id);
+  const responseBody = formatResponse
+    ? formatResponse({ booking: finalBooking, refund: txRefund })
+    : { booking: finalBooking, refund: txRefund };
+
+  if (normalizedKey) {
+    idempotencyModel.saveIdempotencyRecord({
+      scope,
+      key: normalizedKey,
+      requestHash,
+      statusCode: 200,
+      responseBody
+    });
+  }
+
+  return {
+    completed: true,
+    replayed: false,
+    statusCode: 200,
+    booking: finalBooking,
+    refund: txRefund,
+    verifiedRole,
+    responseBody
+  };
+}
+
+export async function cancelBooking({
   bookingId,
   actorRole,
   actorUser = null,
@@ -1023,7 +1386,7 @@ export function cancelBooking({
       })
     : null;
 
-  const txResult = withTransaction(() => {
+  const tx1Result = withTransaction(() => {
     const booking = bookingModel.findBookingById(parsedBookingId);
     if (!booking) {
       throw new AppError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
@@ -1050,6 +1413,7 @@ export function cancelBooking({
           );
         }
         return {
+          completed: true,
           replayed: true,
           statusCode: existing.status_code,
           responseBody: existing.response_body,
@@ -1116,169 +1480,119 @@ export function cancelBooking({
       }
     }
 
-    const fromStatus = booking.status;
-    const beforeBooking = buildSafeBookingSnapshot(booking);
-    const beforePayment = buildSafePaymentSnapshot(payment);
-    let txRefund = null;
-
-    if (
+    const canRefund =
       refundAmountPence > 0 &&
       payment &&
-      ['succeeded', 'partially_refunded'].includes(payment.status)
-    ) {
-      const refundOutput = paymentService.refundPayment({
+      ['succeeded', 'partially_refunded'].includes(payment.status);
+
+    if (canRefund && payment.provider === 'stripe') {
+      return {
+        completed: false,
+        replayed: false,
+        booking,
+        payment,
+        verifiedRole,
+        refundPercent,
+        refundAmountPence,
+        usedManagerOverride
+      };
+    }
+
+    let refundOutput = null;
+    if (canRefund) {
+      refundOutput = paymentService.refundPayment({
         payment,
         amountPence: refundAmountPence,
         reason: cleanReason || `Booking cancelled by ${verifiedRole}`
       });
-
-      const updatedPayment = paymentModel.updatePayment(
-        payment.id,
-        {
-          status: refundOutput.status,
-          refunded_amount_pence: refundOutput.refundedAmountPence,
-          refund_reason: refundOutput.refundReason,
-          refunded_at: refundOutput.refundedAt
-        },
-        {
-          expectedVersion: payment.version,
-          expectedRefundedAmountPence: alreadyRefunded
-        }
-      );
-
-      const refundRecord = paymentModel.createRefundRecord({
-        paymentId: payment.id,
-        bookingId: booking.id,
-        providerRefundId: refundOutput.providerRefundId,
-        amountPence: refundOutput.refundIncrementPence,
-        currency: payment.currency || 'GBP',
-        reason: refundOutput.refundReason,
-        actorUserId: actorUser?.id ?? null,
-        actorRole: verifiedRole,
-        idempotencyKey: normalizedKey
-      });
-
-      txRefund = {
-        ...refundOutput,
-        refundId: refundRecord.id,
-        refundPercent,
-        payment: updatedPayment
-      };
     }
 
-    const updatedBooking = bookingModel.updateBooking(
-      booking.id,
-      {
-        status: 'cancelled',
-        cancellation_reason: cleanReason || `Cancelled by ${verifiedRole}`,
-        cancelled_at: getSqliteNow()
-      },
-      {
-        expectedVersion: booking.version,
-        expectedStatus: booking.status
-      }
-    );
-
-    assignmentModel.deactivateActiveAssignment(booking.id, 'booking_cancelled');
-
-    if (booking.cleaner_id) {
-      reconcileCleanerAvailabilityAfterLeavingActiveJob(
-        booking.cleaner_id,
-        booking.id
-      );
-    }
-
-    bookingModel.addBookingEvent({
-      bookingId: booking.id,
-      actorUserId: actorUser?.id ?? null,
-      actorRole: verifiedRole,
-      eventType: 'booking_cancelled',
-      fromStatus,
-      toStatus: 'cancelled',
-      metadata: {
-        reason: cleanReason || null,
-        refund_percent: refundPercent,
-        refund_amount_pence: txRefund?.refundIncrementPence ?? 0,
-        provider_refund_id: txRefund?.providerRefundId ?? null,
-        override_refund_percent: usedManagerOverride ? refundPercent : null
-      }
-    });
-
-    auditModel.recordAuditLog({
-      actorUserId: actorUser?.id ?? null,
-      actorRole: verifiedRole,
-      action: usedManagerOverride
-        ? 'booking.cancel_override_refund'
-        : 'booking.cancel',
-      targetType: 'booking',
-      targetId: booking.id,
-      beforeState: {
-        booking: beforeBooking,
-        payment: beforePayment
-      },
-      afterState: {
-        booking: buildSafeBookingSnapshot(updatedBooking),
-        payment: txRefund?.payment
-          ? buildSafePaymentSnapshot(txRefund.payment)
-          : beforePayment
-      },
-      reason: cleanReason || null,
-      metadata: {
-        reference_code: booking.reference_code,
-        refund_percent: refundPercent,
-        refund_amount_pence: txRefund?.refundIncrementPence ?? 0,
-        provider_refund_id: txRefund?.providerRefundId ?? null,
-        override_refund_percent: usedManagerOverride ? refundPercent : null
-      }
-    });
-
-    const finalBooking = bookingModel.findBookingById(booking.id);
-    const responseBody = formatResponse
-      ? formatResponse({ booking: finalBooking, refund: txRefund })
-      : { booking: finalBooking, refund: txRefund };
-
-    if (normalizedKey) {
-      idempotencyModel.saveIdempotencyRecord({
-        scope,
-        key: normalizedKey,
-        requestHash,
-        statusCode: 200,
-        responseBody
-      });
-    }
-
-    return {
-      replayed: false,
-      statusCode: 200,
-      booking: finalBooking,
-      refund: txRefund,
+    return commitCancellationInTx({
+      booking,
+      payment,
       verifiedRole,
-      responseBody
-    };
+      cleanReason,
+      refundPercent,
+      refundOutput,
+      usedManagerOverride,
+      actorUser,
+      normalizedKey,
+      scope,
+      requestHash,
+      formatResponse,
+      expectedBookingVersion: booking.version,
+      expectedPaymentVersion: payment?.version,
+      expectedRefundedAmountPence: alreadyRefunded
+    });
   });
 
-  if (txResult.replayed) {
+  if (tx1Result.replayed) {
     return {
-      booking: txResult.responseBody?.booking ?? null,
-      refund: txResult.responseBody?.refund ?? null,
+      booking: tx1Result.responseBody?.booking ?? null,
+      refund: tx1Result.responseBody?.refund ?? null,
       replayed: true,
-      statusCode: txResult.statusCode,
-      responseBody: txResult.responseBody
+      statusCode: tx1Result.statusCode,
+      responseBody: tx1Result.responseBody
     };
   }
 
+  let finalResult = tx1Result;
+  if (!tx1Result.completed) {
+    const refundOutput = await paymentService.refundPayment({
+      payment: tx1Result.payment,
+      amountPence: tx1Result.refundAmountPence,
+      reason: cleanReason || `Booking cancelled by ${tx1Result.verifiedRole}`,
+      idempotencyKey: normalizedKey
+        ? `cancel_refund_${parsedBookingId}_${normalizedKey}`
+        : `cancel_refund_${parsedBookingId}_v${tx1Result.payment.version}_${tx1Result.refundAmountPence}`
+    });
+
+    finalResult = withTransaction(() => {
+      const freshBooking = bookingModel.findBookingById(parsedBookingId);
+      if (!freshBooking) {
+        throw new AppError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
+      }
+      if (['completed', 'cancelled'].includes(freshBooking.status)) {
+        throw new AppError(
+          409,
+          'CONCURRENT_MODIFICATION',
+          'Booking was modified concurrently. Please refresh and retry.'
+        );
+      }
+      const freshPayment = paymentModel.findPaymentById(tx1Result.payment.id);
+      return commitCancellationInTx({
+        booking: freshBooking,
+        payment: freshPayment,
+        verifiedRole: tx1Result.verifiedRole,
+        cleanReason,
+        refundPercent: tx1Result.refundPercent,
+        refundOutput,
+        usedManagerOverride: tx1Result.usedManagerOverride,
+        actorUser,
+        normalizedKey,
+        scope,
+        requestHash,
+        formatResponse,
+        expectedBookingVersion: tx1Result.booking.version,
+        expectedPaymentVersion: tx1Result.payment.version,
+        expectedRefundedAmountPence:
+          tx1Result.payment.refunded_amount_pence ?? 0
+      });
+    });
+  }
+
   notificationService.notifyBookingCancelled(
-    txResult.booking,
-    txResult.refund,
-    txResult.verifiedRole
+    finalResult.booking,
+    finalResult.refund,
+    finalResult.verifiedRole
   );
 
   return {
-    booking: txResult.booking,
-    refund: txResult.refund,
+    booking: finalResult.booking,
+    refund: finalResult.refund,
     replayed: false,
-    statusCode: txResult.statusCode,
-    responseBody: txResult.responseBody
+    statusCode: finalResult.statusCode,
+    responseBody: finalResult.responseBody
   };
 }
 
@@ -1662,4 +1976,829 @@ export function submitJobReport({
   notificationService.notifyManagersJobReport(booking, cleanerUser, report);
 
   return report;
+}
+
+
+function commitManualRefundInTx({
+  payment,
+  booking,
+  refundResult,
+  actorUser,
+  idempotencyKey,
+  idempotencyScope,
+  requestHash,
+  expectedPaymentVersion,
+  expectedRefundedAmountPence
+}) {
+  const beforePayment = buildSafePaymentSnapshot(payment);
+  const existingRefund = paymentModel.findRefundByProviderRefundId(
+    refundResult.providerRefundId
+  );
+
+  const savedPayment = paymentModel.updatePayment(
+    payment.id,
+    {
+      status: refundResult.status,
+      refunded_amount_pence: refundResult.refundedAmountPence,
+      refund_reason: refundResult.refundReason,
+      refunded_at: refundResult.refundedAt
+    },
+    {
+      expectedVersion: expectedPaymentVersion ?? payment.version,
+      expectedRefundedAmountPence:
+        expectedRefundedAmountPence ?? payment.refunded_amount_pence ?? 0
+    }
+  );
+
+  const refundRecord =
+    existingRefund ||
+    paymentModel.createRefundRecord({
+      paymentId: payment.id,
+      bookingId: payment.booking_id,
+      providerRefundId: refundResult.providerRefundId,
+      amountPence: refundResult.refundIncrementPence,
+      currency: payment.currency || 'GBP',
+      reason: refundResult.refundReason,
+      actorUserId: actorUser?.id ?? null,
+      actorRole: actorUser?.role ?? 'manager',
+      idempotencyKey
+    });
+
+  if (booking) {
+    bookingModel.addBookingEvent({
+      bookingId: booking.id,
+      actorUserId: actorUser?.id ?? null,
+      actorRole: actorUser?.role ?? 'manager',
+      eventType: 'refund_issued',
+      fromStatus: booking.status,
+      toStatus: booking.status,
+      metadata: {
+        payment_id: payment.id,
+        refund_id: refundRecord.id,
+        provider_refund_id: refundResult.providerRefundId,
+        refund_increment_pence: refundResult.refundIncrementPence,
+        total_refunded_pence: refundResult.refundedAmountPence,
+        reason: refundResult.refundReason
+      }
+    });
+  }
+
+  auditModel.recordAuditLog({
+    actorUserId: actorUser?.id ?? null,
+    actorRole: actorUser?.role ?? 'manager',
+    action: 'payment.refund',
+    targetType: 'payment',
+    targetId: payment.id,
+    beforeState: beforePayment,
+    afterState: buildSafePaymentSnapshot(savedPayment),
+    reason: refundResult.refundReason,
+    metadata: {
+      booking_id: payment.booking_id,
+      reference_code: booking?.reference_code ?? null,
+      refund_id: refundRecord.id,
+      provider_refund_id: refundResult.providerRefundId,
+      refund_increment_pence: refundResult.refundIncrementPence,
+      total_refunded_pence: refundResult.refundedAmountPence
+    }
+  });
+
+  const responseBody = {
+    payment: savedPayment,
+    refund: {
+      ...refundResult,
+      refundId: refundRecord.id
+    }
+  };
+
+  if (idempotencyKey) {
+    idempotencyModel.saveIdempotencyRecord({
+      scope: idempotencyScope,
+      key: idempotencyKey,
+      requestHash,
+      statusCode: 200,
+      responseBody
+    });
+  }
+
+  return {
+    completed: true,
+    replayed: false,
+    statusCode: 200,
+    responseBody,
+    booking,
+    updatedPayment: savedPayment,
+    refundResult
+  };
+}
+
+export async function issueManualRefund({
+  paymentId,
+  actorUser,
+  amountPence = undefined,
+  reason = 'Manager manual refund',
+  expectedVersion = undefined,
+  idempotencyKey = null
+}) {
+  const parsedPaymentId = Number(paymentId);
+  const normalizedKey = idempotencyModel.normalizeIdempotencyKey(idempotencyKey);
+  const parsedExpectedVersion = parseOptionalExpectedVersion(expectedVersion);
+  const cleanReason = reason ? String(reason).trim() : 'Manager manual refund';
+  const idempotencyScope = `payment:refund:${parsedPaymentId}`;
+
+  const requestHash = normalizedKey
+    ? idempotencyModel.computeRequestHash({
+        paymentId: parsedPaymentId,
+        amountPence: amountPence ?? null,
+        reason: cleanReason,
+        expectedVersion: parsedExpectedVersion ?? null
+      })
+    : null;
+
+  const tx1Result = withTransaction(() => {
+    const payment = paymentModel.findPaymentById(parsedPaymentId);
+    if (!payment) {
+      throw new AppError(404, 'PAYMENT_NOT_FOUND', 'Payment record not found.');
+    }
+
+    if (normalizedKey) {
+      const existingRecord = idempotencyModel.findValidIdempotencyRecord(
+        idempotencyScope,
+        normalizedKey
+      );
+      if (existingRecord) {
+        if (existingRecord.request_hash !== requestHash) {
+          throw new AppError(
+            409,
+            'IDEMPOTENCY_KEY_CONFLICT',
+            'This Idempotency-Key was already used with a different refund payload.'
+          );
+        }
+        return {
+          completed: true,
+          replayed: true,
+          statusCode: existingRecord.status_code,
+          responseBody: existingRecord.response_body
+        };
+      }
+    }
+
+    if (
+      parsedExpectedVersion !== undefined &&
+      Number(payment.version) !== parsedExpectedVersion
+    ) {
+      throw new AppError(
+        409,
+        'CONCURRENT_MODIFICATION',
+        'Payment was modified concurrently. Please refresh and retry.'
+      );
+    }
+
+    if (!['succeeded', 'partially_refunded'].includes(payment.status)) {
+      throw new AppError(
+        400,
+        'PAYMENT_NOT_REFUNDABLE',
+        `Payment in status "${payment.status}" cannot be refunded.`
+      );
+    }
+
+    const alreadyRefunded = Number(payment.refunded_amount_pence || 0);
+    const remaining = Number(payment.amount_pence) - alreadyRefunded;
+    const requested =
+      amountPence !== undefined ? Math.round(Number(amountPence)) : remaining;
+
+    if (!Number.isFinite(requested) || requested <= 0 || requested > remaining) {
+      throw new AppError(
+        400,
+        'INVALID_REFUND_AMOUNT',
+        `Refund amount must be between 1 and ${remaining} pence.`
+      );
+    }
+
+    const booking = bookingModel.findBookingById(payment.booking_id);
+
+    if (payment.provider === 'stripe') {
+      return {
+        completed: false,
+        replayed: false,
+        payment,
+        booking,
+        requestedAmountPence: requested
+      };
+    }
+
+    const refundResult = paymentService.refundPayment({
+      payment,
+      amountPence: requested,
+      reason: cleanReason
+    });
+
+    return commitManualRefundInTx({
+      payment,
+      booking,
+      refundResult,
+      actorUser,
+      idempotencyKey: normalizedKey,
+      idempotencyScope,
+      requestHash,
+      expectedPaymentVersion: payment.version,
+      expectedRefundedAmountPence: alreadyRefunded
+    });
+  });
+
+  if (tx1Result.replayed) {
+    return {
+      replayed: true,
+      statusCode: tx1Result.statusCode,
+      responseBody: tx1Result.responseBody
+    };
+  }
+
+  let finalResult = tx1Result;
+  if (!tx1Result.completed) {
+    const refundResult = await paymentService.refundPayment({
+      payment: tx1Result.payment,
+      amountPence: tx1Result.requestedAmountPence,
+      reason: cleanReason,
+      idempotencyKey: normalizedKey
+        ? `manual_refund_${parsedPaymentId}_${normalizedKey}`
+        : `manual_refund_${parsedPaymentId}_v${tx1Result.payment.version}_${tx1Result.requestedAmountPence}`
+    });
+
+    finalResult = withTransaction(() => {
+      const freshPayment = paymentModel.findPaymentById(parsedPaymentId);
+      if (!freshPayment) {
+        throw new AppError(404, 'PAYMENT_NOT_FOUND', 'Payment record not found.');
+      }
+      const freshBooking = bookingModel.findBookingById(freshPayment.booking_id);
+      return commitManualRefundInTx({
+        payment: freshPayment,
+        booking: freshBooking,
+        refundResult,
+        actorUser,
+        idempotencyKey: normalizedKey,
+        idempotencyScope,
+        requestHash,
+        expectedPaymentVersion: tx1Result.payment.version,
+        expectedRefundedAmountPence: tx1Result.payment.refunded_amount_pence ?? 0
+      });
+    });
+  }
+
+  if (finalResult.booking) {
+    notificationService.notifyRefundProcessed(
+      finalResult.booking,
+      finalResult.updatedPayment,
+      finalResult.refundResult.refundIncrementPence
+    );
+  }
+
+  return {
+    replayed: false,
+    statusCode: finalResult.statusCode,
+    responseBody: finalResult.responseBody
+  };
+}
+
+export function settleStripePaymentInTx({
+  payment,
+  booking,
+  providerPaymentId = null,
+  checkoutSessionId = null,
+  paymentIntentStatus = 'succeeded',
+  eventType = null,
+  providerEventId = null,
+  actorUser = null,
+  action = 'payment.webhook_confirmed',
+  markReconciled = false
+}) {
+  if (!payment) {
+    return { updatedPayment: null, updatedBooking: booking ?? null, shouldNotify: false };
+  }
+
+  const nowIso = new Date().toISOString();
+  const beforePayment = buildSafePaymentSnapshot(payment);
+  const beforeBooking = buildSafeBookingSnapshot(booking);
+  let updatedPayment = payment;
+  let updatedBooking = booking;
+  let shouldNotify = false;
+
+  const canSettlePayment =
+    payment.status === 'pending' ||
+    (payment.status === 'failed' && booking?.status === 'pending');
+
+  if (canSettlePayment) {
+    const nextProviderPaymentId =
+      providerPaymentId || payment.provider_payment_id;
+    const nextSessionId =
+      checkoutSessionId || payment.provider_checkout_session_id || null;
+
+    updatedPayment = paymentModel.updatePayment(
+      payment.id,
+      {
+        status: 'succeeded',
+        provider_payment_id: nextProviderPaymentId,
+        provider_checkout_session_id: nextSessionId,
+        payment_intent_status: paymentIntentStatus || 'succeeded',
+        settled_at: payment.settled_at || nowIso,
+        ...(markReconciled ? { reconciled_at: nowIso } : {})
+      },
+      { expectedVersion: payment.version }
+    );
+  } else if (payment.status === 'succeeded') {
+    const patch = {};
+    if (
+      providerPaymentId &&
+      String(payment.provider_payment_id || '').startsWith('stripe_pending_')
+    ) {
+      patch.provider_payment_id = providerPaymentId;
+    }
+    if (checkoutSessionId && !payment.provider_checkout_session_id) {
+      patch.provider_checkout_session_id = checkoutSessionId;
+    }
+    if (!payment.settled_at) {
+      patch.settled_at = nowIso;
+    }
+    if (markReconciled && !payment.reconciled_at) {
+      patch.reconciled_at = nowIso;
+    }
+    if (Object.keys(patch).length > 0) {
+      updatedPayment = paymentModel.updatePayment(payment.id, patch, {
+        expectedVersion: payment.version
+      });
+    }
+  }
+
+  if (booking && booking.status === 'pending') {
+    updatedBooking = bookingModel.updateBooking(
+      booking.id,
+      { status: 'confirmed' },
+      { expectedVersion: booking.version, expectedStatus: 'pending' }
+    );
+
+    bookingModel.addBookingEvent({
+      bookingId: booking.id,
+      actorUserId: actorUser?.id ?? null,
+      actorRole: actorUser?.role ?? 'system',
+      eventType: 'payment_confirmed',
+      fromStatus: 'pending',
+      toStatus: 'confirmed',
+      metadata: {
+        provider: 'stripe',
+        provider_payment_id: updatedPayment.provider_payment_id,
+        provider_checkout_session_id:
+          updatedPayment.provider_checkout_session_id ?? null,
+        amount_pence: updatedPayment.amount_pence,
+        ...(providerEventId ? { provider_event_id: providerEventId } : {})
+      }
+    });
+
+    auditModel.recordAuditLog({
+      actorUserId: actorUser?.id ?? null,
+      actorRole: actorUser?.role ?? 'system',
+      action,
+      targetType: 'payment',
+      targetId: updatedPayment.id,
+      beforeState: {
+        booking: beforeBooking,
+        payment: beforePayment
+      },
+      afterState: {
+        booking: buildSafeBookingSnapshot(updatedBooking),
+        payment: buildSafePaymentSnapshot(updatedPayment)
+      },
+      metadata: {
+        booking_id: booking.id,
+        reference_code: booking.reference_code,
+        ...(eventType ? { event_type: eventType } : {}),
+        ...(providerEventId ? { provider_event_id: providerEventId } : {})
+      }
+    });
+
+    shouldNotify = true;
+  }
+
+  return { updatedPayment, updatedBooking, shouldNotify };
+}
+
+export function failStripePaymentInTx({
+  payment,
+  booking,
+  providerPaymentId = null,
+  paymentIntentStatus = 'failed',
+  failureCode = null,
+  failureMessage = null,
+  eventType = null,
+  providerEventId = null,
+  actorUser = null,
+  action = 'payment.webhook_failed',
+  markReconciled = false
+}) {
+  if (!payment || payment.status !== 'pending') {
+    return {
+      updatedPayment: payment ?? null,
+      updatedBooking: booking ?? null,
+      changed: false
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const beforePayment = buildSafePaymentSnapshot(payment);
+
+  const updatedPayment = paymentModel.updatePayment(
+    payment.id,
+    {
+      status: 'failed',
+      provider_payment_id: providerPaymentId || payment.provider_payment_id,
+      payment_intent_status: paymentIntentStatus || 'failed',
+      ...(markReconciled ? { reconciled_at: nowIso } : {})
+    },
+    { expectedVersion: payment.version }
+  );
+
+  if (booking) {
+    bookingModel.addBookingEvent({
+      bookingId: booking.id,
+      actorUserId: actorUser?.id ?? null,
+      actorRole: actorUser?.role ?? 'system',
+      eventType: 'payment_failed',
+      fromStatus: booking.status,
+      toStatus: booking.status,
+      metadata: {
+        provider: 'stripe',
+        provider_payment_id: updatedPayment.provider_payment_id,
+        failure_code: failureCode || null,
+        failure_message: failureMessage || null,
+        ...(providerEventId ? { provider_event_id: providerEventId } : {})
+      }
+    });
+  }
+
+  auditModel.recordAuditLog({
+    actorUserId: actorUser?.id ?? null,
+    actorRole: actorUser?.role ?? 'system',
+    action,
+    targetType: 'payment',
+    targetId: updatedPayment.id,
+    beforeState: beforePayment,
+    afterState: buildSafePaymentSnapshot(updatedPayment),
+    metadata: {
+      booking_id: booking?.id ?? payment.booking_id,
+      reference_code: booking?.reference_code ?? null,
+      failure_code: failureCode || null,
+      ...(eventType ? { event_type: eventType } : {}),
+      ...(providerEventId ? { provider_event_id: providerEventId } : {})
+    }
+  });
+
+  return {
+    updatedPayment,
+    updatedBooking: booking ?? null,
+    changed: true
+  };
+}
+
+export function reconcileStripeRefundsInTx({
+  payment,
+  booking,
+  chargeObject = {},
+  providerEventId = null,
+  actorUser = null
+}) {
+  if (!payment) {
+    return { updatedPayment: null, newRefundCount: 0 };
+  }
+
+  const beforePayment = buildSafePaymentSnapshot(payment);
+  const stripeRefunds = Array.isArray(chargeObject?.refunds?.data)
+    ? chargeObject.refunds.data
+    : [];
+  let newRefundCount = 0;
+
+  for (const sr of stripeRefunds) {
+    if (sr?.status && !['succeeded', 'pending'].includes(sr.status)) {
+      continue;
+    }
+    const refundId = String(sr?.id || '').trim();
+    if (!refundId) continue;
+
+    const existing = paymentModel.findRefundByProviderRefundId(refundId);
+    if (!existing) {
+      const amount = Math.round(Number(sr.amount || 0));
+      if (amount > 0) {
+        paymentModel.createRefundRecord({
+          paymentId: payment.id,
+          bookingId: payment.booking_id,
+          providerRefundId: refundId,
+          amountPence: amount,
+          currency: String(sr.currency || payment.currency || 'GBP').toUpperCase(),
+          reason: sr.metadata?.reason || sr.reason || 'Stripe refund webhook',
+          actorUserId: actorUser?.id ?? null,
+          actorRole: actorUser?.role ?? 'system'
+        });
+        newRefundCount += 1;
+      }
+    }
+  }
+
+  if (
+    stripeRefunds.length === 0 &&
+    Number(chargeObject?.amount_refunded || 0) >
+      Number(payment.refunded_amount_pence || 0) &&
+    providerEventId
+  ) {
+    const fallbackRefundId = `stripe_wh_ref_${providerEventId}`;
+    const existing = paymentModel.findRefundByProviderRefundId(fallbackRefundId);
+    if (!existing) {
+      const delta =
+        Math.round(Number(chargeObject.amount_refunded)) -
+        Number(payment.refunded_amount_pence || 0);
+      if (delta > 0) {
+        paymentModel.createRefundRecord({
+          paymentId: payment.id,
+          bookingId: payment.booking_id,
+          providerRefundId: fallbackRefundId,
+          amountPence: delta,
+          currency: String(
+            chargeObject.currency || payment.currency || 'GBP'
+          ).toUpperCase(),
+          reason: 'Stripe refund webhook',
+          actorUserId: actorUser?.id ?? null,
+          actorRole: actorUser?.role ?? 'system'
+        });
+        newRefundCount += 1;
+      }
+    }
+  }
+
+  const allRefunds = paymentModel.listRefundsForPayment(payment.id);
+  const sumRefunds = allRefunds.reduce(
+    (acc, r) => acc + Number(r.amount_pence || 0),
+    0
+  );
+  const reportedRefunded = Number.isFinite(Number(chargeObject?.amount_refunded))
+    ? Math.round(Number(chargeObject.amount_refunded))
+    : 0;
+  const targetRefundedPence = Math.min(
+    Number(payment.amount_pence || 0),
+    Math.max(sumRefunds, reportedRefunded)
+  );
+
+  let nextStatus = payment.status;
+  if (targetRefundedPence >= Number(payment.amount_pence || 0) && targetRefundedPence > 0) {
+    nextStatus = 'refunded';
+  } else if (targetRefundedPence > 0) {
+    nextStatus = 'partially_refunded';
+  }
+
+  let updatedPayment = payment;
+  const amountChanged =
+    targetRefundedPence !== Number(payment.refunded_amount_pence || 0);
+  const statusChanged = nextStatus !== payment.status;
+
+  if (amountChanged || statusChanged) {
+    updatedPayment = paymentModel.updatePayment(
+      payment.id,
+      {
+        status: nextStatus,
+        refunded_amount_pence: targetRefundedPence,
+        refund_reason: payment.refund_reason || 'Stripe refund',
+        refunded_at: payment.refunded_at || new Date().toISOString()
+      },
+      { expectedVersion: payment.version }
+    );
+
+    if (booking) {
+      bookingModel.addBookingEvent({
+        bookingId: booking.id,
+        actorUserId: actorUser?.id ?? null,
+        actorRole: actorUser?.role ?? 'system',
+        eventType: 'refund_reconciled',
+        fromStatus: booking.status,
+        toStatus: booking.status,
+        metadata: {
+          payment_id: payment.id,
+          refunded_amount_pence: targetRefundedPence,
+          new_refunds_inserted: newRefundCount,
+          ...(providerEventId ? { provider_event_id: providerEventId } : {})
+        }
+      });
+    }
+
+    auditModel.recordAuditLog({
+      actorUserId: actorUser?.id ?? null,
+      actorRole: actorUser?.role ?? 'system',
+      action: 'payment.webhook_refunded',
+      targetType: 'payment',
+      targetId: payment.id,
+      beforeState: beforePayment,
+      afterState: buildSafePaymentSnapshot(updatedPayment),
+      metadata: {
+        booking_id: payment.booking_id,
+        reference_code: booking?.reference_code ?? null,
+        refunded_amount_pence: targetRefundedPence,
+        new_refunds_inserted: newRefundCount,
+        ...(providerEventId ? { provider_event_id: providerEventId } : {})
+      }
+    });
+  }
+
+  return { updatedPayment, newRefundCount };
+}
+
+export async function reconcileStaleStripePayments({
+  actorUser = null,
+  olderThanMinutes = 15
+} = {}) {
+  const stalePayments = paymentModel.listStalePendingStripePayments({
+    olderThanMinutes
+  });
+
+  const results = [];
+  const notificationsToSend = [];
+  let settledCount = 0;
+  let failedCount = 0;
+  let unchangedCount = 0;
+  let errorCount = 0;
+
+  for (const stale of stalePayments) {
+    let outcome = 'unchanged';
+    let providerPaymentId = stale.provider_payment_id;
+    let paymentIntentStatus = stale.payment_intent_status;
+    let failureCode = null;
+    let failureMessage = null;
+
+    try {
+      if (stale.provider_checkout_session_id) {
+        const session = await paymentService.retrieveCheckoutSession(
+          stale.provider_checkout_session_id
+        );
+        const piObj =
+          session?.payment_intent && typeof session.payment_intent === 'object'
+            ? session.payment_intent
+            : null;
+        const resolvedPiId =
+          typeof session?.payment_intent === 'string'
+            ? session.payment_intent
+            : piObj?.id ?? null;
+        if (resolvedPiId) {
+          providerPaymentId = resolvedPiId;
+        }
+
+        if (
+          session?.payment_status === 'paid' ||
+          piObj?.status === 'succeeded'
+        ) {
+          outcome = 'succeeded';
+          paymentIntentStatus = 'succeeded';
+        } else if (
+          session?.status === 'expired' ||
+          piObj?.status === 'canceled'
+        ) {
+          outcome = 'failed';
+          paymentIntentStatus =
+            session?.status === 'expired' ? 'expired' : 'canceled';
+          failureCode = piObj?.last_payment_error?.code || session?.status || 'expired';
+          failureMessage =
+            piObj?.last_payment_error?.message ||
+            'Checkout session expired before payment completion.';
+        } else if (resolvedPiId && !piObj) {
+          const pi = await paymentService.retrievePaymentIntent(resolvedPiId);
+          paymentIntentStatus = pi?.status || paymentIntentStatus;
+          if (pi?.status === 'succeeded') {
+            outcome = 'succeeded';
+          } else if (pi?.status === 'canceled' || pi?.last_payment_error) {
+            outcome = 'failed';
+            failureCode = pi?.last_payment_error?.code || pi?.status || 'failed';
+            failureMessage =
+              pi?.last_payment_error?.message || 'Stripe PaymentIntent failed.';
+          }
+        }
+      } else if (
+        stale.provider_payment_id &&
+        !String(stale.provider_payment_id).startsWith('stripe_pending_')
+      ) {
+        const pi = await paymentService.retrievePaymentIntent(
+          stale.provider_payment_id
+        );
+        paymentIntentStatus = pi?.status || paymentIntentStatus;
+        if (pi?.status === 'succeeded') {
+          outcome = 'succeeded';
+        } else if (pi?.status === 'canceled' || pi?.last_payment_error) {
+          outcome = 'failed';
+          failureCode = pi?.last_payment_error?.code || pi?.status || 'failed';
+          failureMessage =
+            pi?.last_payment_error?.message || 'Stripe PaymentIntent failed.';
+        }
+      }
+    } catch (err) {
+      errorCount += 1;
+      results.push({
+        paymentId: stale.id,
+        bookingId: stale.booking_id,
+        referenceCode: stale.reference_code,
+        outcome: 'error',
+        error: err?.message || 'Failed to inspect Stripe session/payment status.'
+      });
+      continue;
+    }
+
+    const txResult = withTransaction(() => {
+      const freshPayment = paymentModel.findPaymentById(stale.id);
+      if (!freshPayment || freshPayment.status !== 'pending') {
+        return { outcome: 'unchanged', shouldNotify: false };
+      }
+      const freshBooking = bookingModel.findBookingById(freshPayment.booking_id);
+
+      if (outcome === 'succeeded') {
+        const res = settleStripePaymentInTx({
+          payment: freshPayment,
+          booking: freshBooking,
+          providerPaymentId,
+          checkoutSessionId: freshPayment.provider_checkout_session_id,
+          paymentIntentStatus: 'succeeded',
+          actorUser,
+          action: 'payment.reconciled_confirmed',
+          markReconciled: true
+        });
+        return {
+          outcome: 'settled',
+          shouldNotify: res.shouldNotify,
+          booking: res.updatedBooking,
+          payment: res.updatedPayment
+        };
+      }
+
+      if (outcome === 'failed') {
+        const res = failStripePaymentInTx({
+          payment: freshPayment,
+          booking: freshBooking,
+          providerPaymentId,
+          paymentIntentStatus,
+          failureCode,
+          failureMessage,
+          actorUser,
+          action: 'payment.reconciled_failed',
+          markReconciled: true
+        });
+        return {
+          outcome: res.changed ? 'failed' : 'unchanged',
+          shouldNotify: false,
+          booking: res.updatedBooking,
+          payment: res.updatedPayment
+        };
+      }
+
+      paymentModel.updatePayment(
+        freshPayment.id,
+        {
+          ...(providerPaymentId &&
+          String(freshPayment.provider_payment_id || '').startsWith('stripe_pending_')
+            ? { provider_payment_id: providerPaymentId }
+            : {}),
+          ...(paymentIntentStatus
+            ? { payment_intent_status: paymentIntentStatus }
+            : {}),
+          reconciled_at: new Date().toISOString()
+        },
+        { expectedVersion: freshPayment.version }
+      );
+      return { outcome: 'unchanged', shouldNotify: false };
+    });
+
+    if (txResult.outcome === 'settled') {
+      settledCount += 1;
+    } else if (txResult.outcome === 'failed') {
+      failedCount += 1;
+    } else {
+      unchangedCount += 1;
+    }
+
+    if (txResult.shouldNotify && txResult.booking && txResult.payment) {
+      notificationsToSend.push({
+        booking: txResult.booking,
+        payment: txResult.payment
+      });
+    }
+
+    results.push({
+      paymentId: stale.id,
+      bookingId: stale.booking_id,
+      referenceCode: stale.reference_code,
+      outcome: txResult.outcome
+    });
+  }
+
+  for (const item of notificationsToSend) {
+    notificationService.notifyBookingConfirmed(item.booking, item.payment);
+    notificationService.notifyManagersNewBooking(item.booking);
+  }
+
+  return {
+    scannedCount: stalePayments.length,
+    settledCount,
+    failedCount,
+    unchangedCount,
+    errorCount,
+    results
+  };
 }

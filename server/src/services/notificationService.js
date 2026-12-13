@@ -1,8 +1,8 @@
 import { queryGet } from '../config/db.js';
-import { isDeployedEnv } from '../config/env.js';
 import * as bookingModel from '../models/bookingModel.js';
 import * as notificationModel from '../models/notificationModel.js';
 import * as userModel from '../models/userModel.js';
+import * as emailService from './emailService.js';
 import { combineScheduleDateTime } from './policyService.js';
 
 const VALID_CHANNELS = new Set(['in_app', 'email', 'both']);
@@ -72,37 +72,6 @@ function formatStatusLabel(status) {
   );
 }
 
-function maskEmailForLogs(email) {
-  if (!email || typeof email !== 'string') return null;
-  if (!isDeployedEnv(process.env.NODE_ENV || 'development')) return email;
-  const [local, domain] = email.split('@');
-  if (!domain) return '***';
-  const visible = local.slice(0, 1);
-  return `${visible}***@${domain}`;
-}
-
-function emitEmailMock({
-  recipientEmail,
-  recipientUserId,
-  type,
-  title,
-  bookingId
-}) {
-  try {
-    const payload = {
-      timestamp: new Date().toISOString(),
-      recipientEmail: maskEmailForLogs(recipientEmail),
-      recipientUserId: recipientUserId ?? null,
-      type,
-      title,
-      bookingId: bookingId ?? null
-    };
-    console.log(`[EMAIL-MOCK] ${JSON.stringify(payload)}`);
-  } catch {
-    // Never let mock logging throw
-  }
-}
-
 export function sendNotification({
   recipientUserId = null,
   recipientEmail = null,
@@ -130,13 +99,22 @@ export function sendNotification({
     scheduledSlot: scheduledSlot ?? null
   });
 
-  if (normalizedChannel === 'email' || normalizedChannel === 'both') {
-    emitEmailMock({
-      recipientEmail,
-      recipientUserId,
-      type,
-      title,
-      bookingId
+  if (
+    (normalizedChannel === 'email' || normalizedChannel === 'both') &&
+    recipientEmail
+  ) {
+    Promise.resolve(
+      emailService.sendTransactionalEmail({
+        to: recipientEmail,
+        type,
+        subject: title,
+        text: message,
+        bookingId: bookingId ?? null
+      })
+    ).catch((err) => {
+      console.error(
+        `[NotificationEmailError] type=${type}: ${err?.message || 'Unknown error'}`
+      );
     });
   }
 

@@ -7,6 +7,10 @@ import { closeDb, initDb, queryGet } from '../src/config/db.js';
 import { runSeed } from '../src/db/seed.js';
 import { createApp } from '../src/app.js';
 import * as paymentModel from '../src/models/paymentModel.js';
+import {
+  clearCapturedTestEmails,
+  getCapturedTestEmails
+} from '../src/services/emailService.js';
 
 async function loginAs(app, email, password = 'LondonClean2026!') {
   const res = await request(app)
@@ -63,12 +67,14 @@ describe('Policies, Payments, Refunds, Guest Claiming & Exports', () => {
   let app;
 
   beforeEach(() => {
+    clearCapturedTestEmails();
     initDb(':memory:');
     runSeed();
     app = createApp();
   });
 
   afterEach(() => {
+    clearCapturedTestEmails();
     closeDb();
   });
 
@@ -321,13 +327,30 @@ describe('Policies, Payments, Refunds, Guest Claiming & Exports', () => {
     const customerToken = regRes.body.token;
     const customerId = regRes.body.user.id;
 
-    // 4. Claim guest booking
+    // 4. Claim guest booking (enforced 2-step guest_claim_otp flow)
+    const otpRequestRes = await request(app)
+      .post('/api/auth/claim-guest/request-otp')
+      .set('Authorization', `Bearer ${customerToken}`)
+      .send({
+        reference_code: guestBooking.reference_code,
+        email: guestEmail
+      });
+    expect(otpRequestRes.status).toBe(200);
+
+    const claimOtpEmail = getCapturedTestEmails()
+      .filter((e) => e.type === 'guest_claim_otp' && e.to === guestEmail)
+      .pop();
+    expect(claimOtpEmail).toBeTruthy();
+    const otpMatch = claimOtpEmail.text.match(/\b(\d{6})\b/);
+    expect(otpMatch).toBeTruthy();
+
     const claimRes = await request(app)
       .post('/api/auth/claim-guest')
       .set('Authorization', `Bearer ${customerToken}`)
       .send({
         reference_code: guestBooking.reference_code,
-        email: guestEmail
+        email: guestEmail,
+        otp: otpMatch[1]
       });
     expect(claimRes.status).toBe(200);
     expect(claimRes.body.claimedCount).toBe(1);

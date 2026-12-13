@@ -1,8 +1,11 @@
+import { env, isPlaceholderSecret } from '../config/env.js';
 import * as serviceModel from '../models/serviceModel.js';
 import * as bookingModel from '../models/bookingModel.js';
+import * as paymentModel from '../models/paymentModel.js';
 import * as jobReportModel from '../models/jobReportModel.js';
 import * as idempotencyModel from '../models/idempotencyModel.js';
 import * as pricingService from '../services/pricingService.js';
+import * as paymentService from '../services/paymentService.js';
 import * as policyService from '../services/policyService.js';
 import * as workflowService from '../services/workflowService.js';
 import { guestReferenceTracker } from '../middleware/rateLimit.js';
@@ -125,8 +128,58 @@ export const getCatalog = asyncHandler(async (_req, res) => {
   const services = serviceModel.listServices({ activeOnly: true });
   const addons = serviceModel.listAddons({ activeOnly: true });
   const policy = policyService.getPolicyRules();
+  const paymentMode = paymentService.getPaymentMode();
+  const rawPublishableKey = String(
+    process.env.STRIPE_PUBLISHABLE_KEY || env.stripePublishableKey || ''
+  ).trim();
+  const stripePublishableKey =
+    paymentMode === 'stripe' &&
+    rawPublishableKey &&
+    !isPlaceholderSecret(rawPublishableKey)
+      ? rawPublishableKey
+      : null;
 
-  res.json({ services, addons, policy });
+  res.json({
+    services,
+    addons,
+    policy,
+    paymentMode,
+    ...(paymentMode === 'stripe' ? { stripePublishableKey } : {})
+  });
+});
+
+export const getCheckoutStatus = asyncHandler(async (req, res) => {
+  const sessionId = String(
+    req.query?.session_id ?? req.query?.sessionId ?? ''
+  ).trim();
+  if (!sessionId) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      'Query parameter session_id is required.'
+    );
+  }
+
+  const payment = paymentModel.findPaymentByCheckoutSessionId(sessionId);
+  if (!payment) {
+    throw new AppError(
+      404,
+      'BOOKING_NOT_FOUND',
+      'No checkout session found for that identifier.'
+    );
+  }
+
+  const booking = bookingModel.findBookingById(payment.booking_id);
+  if (!booking) {
+    throw new AppError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
+  }
+
+  res.json({
+    reference_code: booking.reference_code,
+    booking_status: booking.status,
+    payment_status: payment.status,
+    settled: payment.status === 'succeeded' && booking.status !== 'pending'
+  });
 });
 
 export const computeQuote = asyncHandler(async (req, res) => {
@@ -253,7 +306,8 @@ export const createPublicBooking = asyncHandler(async (req, res) => {
   const result = await workflowService.createAndPayBooking({
     customerUser,
     payload: normalizedPayload,
-    idempotencyKey
+    idempotencyKey,
+    clientBaseUrl: req.get('origin') || null
   });
 
   if (result.replayed) {

@@ -20,10 +20,12 @@ import {
 } from 'lucide-react';
 import {
   api,
+  claimGuestBookings,
   formatDate,
   formatDateTime,
   formatGBP,
   getLondonDateDaysAhead,
+  requestGuestClaimOtp,
   resolveAssetUrl
 } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
@@ -114,6 +116,10 @@ export default function GuestLookupPage() {
   const [claimName, setClaimName] = useState('');
   const [claimPhone, setClaimPhone] = useState('');
   const [claimPassword, setClaimPassword] = useState('');
+  const [claimOtpSent, setClaimOtpSent] = useState(false);
+  const [claimOtp, setClaimOtp] = useState('');
+  const [claimOtpInfo, setClaimOtpInfo] = useState('');
+  const [sendingClaimOtp, setSendingClaimOtp] = useState(false);
   const [claiming, setClaiming] = useState(false);
   const [claimError, setClaimError] = useState('');
   const [claimSuccess, setClaimSuccess] = useState('');
@@ -144,6 +150,9 @@ export default function GuestLookupPage() {
       setLookupEmail(cleanEmail);
       setClaimName(data.booking?.guest_name || '');
       setClaimPhone(data.booking?.guest_phone || '');
+      setClaimOtpSent(false);
+      setClaimOtp('');
+      setClaimOtpInfo('');
       setClaimSuccess('');
       setClaimError('');
     } catch (err) {
@@ -236,13 +245,40 @@ export default function GuestLookupPage() {
     }
   }
 
-  async function handleClaimToLoggedInAccount() {
+  async function handleSendClaimOtp() {
+    if (!booking?.reference_code) return;
     setClaimError('');
+    setClaimOtpInfo('');
+    setSendingClaimOtp(true);
+    try {
+      await requestGuestClaimOtp(booking.reference_code);
+      setClaimOtpSent(true);
+      setClaimOtp('');
+      setClaimOtpInfo(
+        'If this guest booking matches your account email, a 6-digit verification code has been sent.'
+      );
+    } catch (err) {
+      setClaimError(err.message || 'Unable to send verification code.');
+    } finally {
+      setSendingClaimOtp(false);
+    }
+  }
+
+  async function handleClaimToLoggedInAccount(e) {
+    if (e) e.preventDefault();
+    setClaimError('');
+    const cleanOtp = claimOtp.trim();
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      setClaimError('Please enter the 6-digit verification code.');
+      return;
+    }
+
     setClaiming(true);
     try {
-      const res = await api.post('/api/auth/claim-guest', {
-        reference_code: booking.reference_code,
-        email: lookupEmail
+      const res = await claimGuestBookings({
+        referenceCode: booking.reference_code,
+        email: lookupEmail,
+        otp: cleanOtp
       });
       if (!res?.claimedCount) {
         setClaimError(
@@ -250,6 +286,9 @@ export default function GuestLookupPage() {
         );
         return;
       }
+      setClaimOtpSent(false);
+      setClaimOtp('');
+      setClaimOtpInfo('');
       setClaimSuccess(
         `Booking ${booking.reference_code} is now linked to ${user.email}.`
       );
@@ -277,7 +316,7 @@ export default function GuestLookupPage() {
 
     setClaiming(true);
     try {
-      const createdUser = await register({
+      await register({
         email: lookupEmail,
         password: claimPassword,
         full_name: claimName.trim(),
@@ -285,18 +324,19 @@ export default function GuestLookupPage() {
         default_address: booking.address_line1 || undefined,
         default_postcode: booking.postcode || undefined
       });
-      await api.post('/api/auth/claim-guest', {
-        reference_code: booking.reference_code,
-        email: lookupEmail
-      });
-      setClaimSuccess(
-        `Account created and ${booking.reference_code} saved to your Customer Dashboard.`
-      );
-      setBooking((prev) =>
-        prev
-          ? { ...prev, is_guest: false, customer_id: createdUser?.id ?? 1 }
-          : prev
-      );
+      try {
+        await requestGuestClaimOtp(booking.reference_code);
+        setClaimOtpSent(true);
+        setClaimOtp('');
+        setClaimOtpInfo(
+          'Account created! Enter the 6-digit verification code sent to your email to link this booking.'
+        );
+      } catch {
+        setClaimOtpSent(false);
+        setClaimOtpInfo(
+          'Account created! Click "Send Verification Code" below to verify and link this booking.'
+        );
+      }
     } catch (err) {
       setClaimError(
         err.message || 'Unable to create account and link booking.'
@@ -614,7 +654,9 @@ export default function GuestLookupPage() {
                           <StatusBadge status={booking.payment_status || 'succeeded'} />
                         </div>
                         <span className="text-sage" style={{ fontSize: '0.82rem' }}>
-                          {booking.card_brand || 'Card'} •••• {booking.card_last4 || '4242'}
+                          {booking.card_last4
+                            ? `${booking.card_brand || 'Card'} •••• ${booking.card_last4}`
+                            : booking.card_brand || 'Stripe Checkout'}
                         </span>
                         {Number(booking.refunded_amount_pence || 0) > 0 && (
                           <span className="text-forest" style={{ fontSize: '0.82rem', fontWeight: 600 }}>
@@ -728,9 +770,10 @@ export default function GuestLookupPage() {
                     ) : user?.role === 'customer' ? (
                       <div className="stack-sm">
                         <p className="text-sage" style={{ fontSize: '0.88rem' }}>
-                          You are signed in as <strong>{user.email}</strong>. Claim{' '}
-                          <strong>{booking.reference_code}</strong> to manage it
-                          from your Customer Dashboard.
+                          You are signed in as <strong>{user.email}</strong>.
+                          Verify ownership via a 6-digit email code to claim{' '}
+                          <strong>{booking.reference_code}</strong> to your
+                          Customer Dashboard.
                         </p>
                         {claimError && (
                           <div className="alert alert-error" role="alert">
@@ -738,20 +781,76 @@ export default function GuestLookupPage() {
                             <span>{claimError}</span>
                           </div>
                         )}
-                        <button
-                          id="claim-logged-in-btn"
-                          type="button"
-                          className="btn btn-primary btn-block"
-                          onClick={handleClaimToLoggedInAccount}
-                          disabled={claiming}
-                        >
-                          <UserCheck size={16} />
-                          <span>
-                            {claiming
-                              ? 'Claiming Booking...'
-                              : 'Claim to Logged-in Account'}
-                          </span>
-                        </button>
+                        {claimOtpInfo && (
+                          <div className="alert alert-info" role="status">
+                            <CheckCircle2 size={16} />
+                            <span>{claimOtpInfo}</span>
+                          </div>
+                        )}
+                        {!claimOtpSent ? (
+                          <button
+                            id="claim-logged-in-send-otp-btn"
+                            type="button"
+                            className="btn btn-primary btn-block"
+                            onClick={handleSendClaimOtp}
+                            disabled={sendingClaimOtp}
+                          >
+                            <UserCheck size={16} />
+                            <span>
+                              {sendingClaimOtp
+                                ? 'Sending Code...'
+                                : 'Send Verification Code'}
+                            </span>
+                          </button>
+                        ) : (
+                          <form
+                            className="stack-sm"
+                            onSubmit={handleClaimToLoggedInAccount}
+                          >
+                            <div className="field">
+                              <label className="label" htmlFor="guest-claim-otp-input">
+                                6-Digit Verification Code
+                              </label>
+                              <input
+                                id="guest-claim-otp-input"
+                                type="text"
+                                inputMode="numeric"
+                                pattern="\d{6}"
+                                maxLength={6}
+                                className="input tabular-nums"
+                                placeholder="123456"
+                                value={claimOtp}
+                                onChange={(e) =>
+                                  setClaimOtp(
+                                    e.target.value.replace(/\D/g, '').slice(0, 6)
+                                  )
+                                }
+                                required
+                              />
+                            </div>
+                            <button
+                              id="claim-logged-in-btn"
+                              type="submit"
+                              className="btn btn-primary btn-block"
+                              disabled={claiming || claimOtp.trim().length !== 6}
+                            >
+                              <UserCheck size={16} />
+                              <span>
+                                {claiming
+                                  ? 'Verifying...'
+                                  : 'Verify & Claim Booking'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={handleSendClaimOtp}
+                              disabled={sendingClaimOtp || claiming}
+                            >
+                              {sendingClaimOtp ? 'Sending...' : 'Resend Code'}
+                            </button>
+                          </form>
+                        )}
                       </div>
                     ) : user ? (
                       <p className="text-sage" style={{ fontSize: '0.88rem' }}>

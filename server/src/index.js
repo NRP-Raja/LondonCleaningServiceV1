@@ -1,12 +1,17 @@
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { env } from './config/env.js';
+import { env, validatePaymentConfig } from './config/env.js';
 import { checkpointAndCloseDb } from './config/db.js';
 import { runMigrations } from './db/migrate.js';
 import { bootstrapInitialManager, seedBaseline } from './db/seed.js';
 import { createApp } from './app.js';
+import {
+  startReminderScheduler,
+  stopReminderScheduler
+} from './jobs/reminderScheduler.js';
 
 export function startServer() {
+  validatePaymentConfig(process.env, env.nodeEnv);
   fs.mkdirSync(env.uploadsDir, { recursive: true });
   runMigrations();
   seedBaseline();
@@ -25,11 +30,20 @@ export function startServer() {
     );
   });
 
+  if (env.nodeEnv !== 'test' && env.reminderCronEnabled) {
+    startReminderScheduler({
+      intervalMs: env.reminderIntervalMs,
+      runImmediately: true
+    });
+  }
+
   let shuttingDown = false;
   const shutdown = (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`Received ${signal}. Closing server and checkpointing SQLite WAL...`);
+    console.log(`Received ${signal}. Stopping jobs, closing server and checkpointing SQLite WAL...`);
+
+    stopReminderScheduler();
 
     const forceTimer = setTimeout(() => {
       checkpointAndCloseDb();

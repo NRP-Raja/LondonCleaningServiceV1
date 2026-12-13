@@ -18,6 +18,7 @@ import cleanerRoutes from './routes/cleanerRoutes.js';
 import managerRoutes from './routes/managerRoutes.js';
 import notificationRoutes from './routes/notificationRoutes.js';
 import uploadRoutes from './routes/uploadRoutes.js';
+import webhookRoutes from './routes/webhookRoutes.js';
 
 const LOCAL_DEV_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
 const APP_VERSION = '1.0.0';
@@ -123,6 +124,8 @@ export function createApp(options = {}) {
       );
     })
   );
+
+  app.use('/api/webhooks', webhookRoutes);
 
   app.use(express.json({ limit: '1mb' }));
   app.use(express.urlencoded({ extended: true }));

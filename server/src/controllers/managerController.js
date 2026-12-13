@@ -10,7 +10,6 @@ import * as jobReportModel from '../models/jobReportModel.js';
 import * as idempotencyModel from '../models/idempotencyModel.js';
 import * as assignmentModel from '../models/assignmentModel.js';
 import * as auditModel from '../models/auditModel.js';
-import * as paymentService from '../services/paymentService.js';
 import * as exportService from '../services/exportService.js';
 import * as workflowService from '../services/workflowService.js';
 import * as notificationService from '../services/notificationService.js';
@@ -682,7 +681,7 @@ export const cancelBooking = asyncHandler(async (req, res) => {
     overrideRefundPercent = parsed;
   }
 
-  const result = workflowService.cancelBooking({
+  const result = await workflowService.cancelBooking({
     bookingId,
     actorRole: 'manager',
     actorUser: req.user,
@@ -1956,8 +1955,6 @@ export const refundPaymentById = asyncHandler(async (req, res) => {
   const idempotencyKey = idempotencyModel.normalizeIdempotencyKey(
     extractIdempotencyKey(req)
   );
-  const idempotencyScope = `payment:refund:${paymentId}`;
-
   const reason = req.body?.reason
     ? String(req.body.reason).trim()
     : 'Manager manual refund';
@@ -1972,201 +1969,48 @@ export const refundPaymentById = asyncHandler(async (req, res) => {
     amountPence = Math.round(Number(rawGbp) * 100);
   }
 
-  const rawExpectedVersion =
+  const expectedVersion =
     req.body?.expected_version ?? req.body?.expectedVersion;
-  let expectedVersion;
-  if (
-    rawExpectedVersion !== undefined &&
-    rawExpectedVersion !== null &&
-    rawExpectedVersion !== ''
-  ) {
-    const parsedVersion = Number(rawExpectedVersion);
-    if (!Number.isInteger(parsedVersion) || parsedVersion < 1) {
-      throw new AppError(
-        400,
-        'INVALID_VERSION',
-        'expected_version must be a positive integer.'
-      );
-    }
-    expectedVersion = parsedVersion;
-  }
 
-  const requestHash = idempotencyKey
-    ? idempotencyModel.computeRequestHash({
-        paymentId,
-        amountPence: amountPence ?? null,
-        reason,
-        expectedVersion: expectedVersion ?? null
-      })
-    : null;
-
-  const txResult = withTransaction(() => {
-    const payment = paymentModel.findPaymentById(paymentId);
-    if (!payment) {
-      throw new AppError(404, 'PAYMENT_NOT_FOUND', 'Payment record not found.');
-    }
-
-    if (idempotencyKey) {
-      const existingRecord = idempotencyModel.findValidIdempotencyRecord(
-        idempotencyScope,
-        idempotencyKey
-      );
-      if (existingRecord) {
-        if (existingRecord.request_hash !== requestHash) {
-          throw new AppError(
-            409,
-            'IDEMPOTENCY_KEY_CONFLICT',
-            'This Idempotency-Key was already used with a different refund payload.'
-          );
-        }
-        return {
-          replayed: true,
-          statusCode: existingRecord.status_code,
-          responseBody: existingRecord.response_body
-        };
-      }
-    }
-
-    if (
-      expectedVersion !== undefined &&
-      Number(payment.version) !== expectedVersion
-    ) {
-      throw new AppError(
-        409,
-        'CONCURRENT_MODIFICATION',
-        'Payment was modified concurrently. Please refresh and retry.'
-      );
-    }
-
-    const booking = bookingModel.findBookingById(payment.booking_id);
-    const beforePayment = {
-      id: payment.id,
-      booking_id: payment.booking_id,
-      status: payment.status,
-      amount_pence: Number(payment.amount_pence ?? 0),
-      refunded_amount_pence: Number(payment.refunded_amount_pence ?? 0),
-      version: Number(payment.version ?? 1)
-    };
-
-    const refundResult = paymentService.refundPayment({
-      payment,
-      amountPence,
-      reason
-    });
-
-    const savedPayment = paymentModel.updatePayment(
-      payment.id,
-      {
-        status: refundResult.status,
-        refunded_amount_pence: refundResult.refundedAmountPence,
-        refund_reason: refundResult.refundReason,
-        refunded_at: refundResult.refundedAt
-      },
-      {
-        expectedVersion: payment.version,
-        expectedRefundedAmountPence: payment.refunded_amount_pence
-      }
-    );
-
-    const refundRecord = paymentModel.createRefundRecord({
-      paymentId: payment.id,
-      bookingId: payment.booking_id,
-      providerRefundId: refundResult.providerRefundId,
-      amountPence: refundResult.refundIncrementPence,
-      currency: payment.currency || 'GBP',
-      reason: refundResult.refundReason,
-      actorUserId: req.user.id,
-      actorRole: 'manager',
-      idempotencyKey
-    });
-
-    if (booking) {
-      bookingModel.addBookingEvent({
-        bookingId: booking.id,
-        actorUserId: req.user.id,
-        actorRole: 'manager',
-        eventType: 'refund_issued',
-        fromStatus: booking.status,
-        toStatus: booking.status,
-        metadata: {
-          payment_id: payment.id,
-          refund_id: refundRecord.id,
-          provider_refund_id: refundResult.providerRefundId,
-          refund_increment_pence: refundResult.refundIncrementPence,
-          total_refunded_pence: refundResult.refundedAmountPence,
-          reason: refundResult.refundReason
-        }
-      });
-    }
-
-    auditModel.recordAuditLog({
-      actorUserId: req.user.id,
-      actorRole: 'manager',
-      action: 'payment.refund',
-      targetType: 'payment',
-      targetId: payment.id,
-      beforeState: beforePayment,
-      afterState: {
-        id: savedPayment.id,
-        booking_id: savedPayment.booking_id,
-        status: savedPayment.status,
-        amount_pence: Number(savedPayment.amount_pence ?? 0),
-        refunded_amount_pence: Number(savedPayment.refunded_amount_pence ?? 0),
-        version: Number(savedPayment.version ?? 1)
-      },
-      reason: refundResult.refundReason,
-      metadata: {
-        booking_id: payment.booking_id,
-        reference_code: booking?.reference_code ?? null,
-        refund_id: refundRecord.id,
-        provider_refund_id: refundResult.providerRefundId,
-        refund_increment_pence: refundResult.refundIncrementPence,
-        total_refunded_pence: refundResult.refundedAmountPence
-      }
-    });
-
-    const responseBody = {
-      payment: savedPayment,
-      refund: {
-        ...refundResult,
-        refundId: refundRecord.id
-      }
-    };
-
-    if (idempotencyKey) {
-      idempotencyModel.saveIdempotencyRecord({
-        scope: idempotencyScope,
-        key: idempotencyKey,
-        requestHash,
-        statusCode: 200,
-        responseBody
-      });
-    }
-
-    return {
-      replayed: false,
-      statusCode: 200,
-      responseBody,
-      booking,
-      updatedPayment: savedPayment,
-      refundResult
-    };
+  const result = await workflowService.issueManualRefund({
+    paymentId,
+    actorUser: req.user,
+    amountPence,
+    reason,
+    expectedVersion,
+    idempotencyKey
   });
 
-  if (txResult.replayed) {
+  if (result.replayed) {
     res.set('X-Idempotency-Replayed', 'true');
-    return res.status(txResult.statusCode || 200).json(txResult.responseBody);
+    return res.status(result.statusCode || 200).json(result.responseBody);
   }
 
-  if (txResult.booking) {
-    notificationService.notifyRefundProcessed(
-      txResult.booking,
-      txResult.updatedPayment,
-      txResult.refundResult.refundIncrementPence
-    );
+  res.json(result.responseBody);
+});
+
+export const reconcilePayments = asyncHandler(async (req, res) => {
+  const rawMinutes =
+    req.body?.olderThanMinutes ?? req.body?.older_than_minutes;
+  let olderThanMinutes = 15;
+  if (rawMinutes !== undefined && rawMinutes !== null && rawMinutes !== '') {
+    const parsed = Number(rawMinutes);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        'olderThanMinutes must be a non-negative number.'
+      );
+    }
+    olderThanMinutes = parsed;
   }
 
-  res.json(txResult.responseBody);
+  const result = await workflowService.reconcileStaleStripePayments({
+    actorUser: req.user,
+    olderThanMinutes
+  });
+
+  res.json(result);
 });
 
 export const listReports = asyncHandler(async (req, res) => {

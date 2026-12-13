@@ -340,8 +340,8 @@ export function runSeed({ forceDemo = false } = {}) {
     for (const u of usersData) {
       execute(
         `INSERT OR IGNORE INTO users (
-          email, password_hash, role, full_name, phone, default_address, default_postcode, is_active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
+          email, password_hash, role, full_name, phone, default_address, default_postcode, email_verified_at, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), 1)`,
         [
           u.email,
           passwordHash,

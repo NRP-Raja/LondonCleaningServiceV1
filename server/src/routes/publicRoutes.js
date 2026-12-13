@@ -9,6 +9,7 @@ import {
 const router = Router();
 
 router.get('/catalog', publicBookingController.getCatalog);
+router.get('/bookings/checkout-status', publicBookingController.getCheckoutStatus);
 router.post('/quote', publicBookingController.computeQuote);
 router.post(
   '/bookings',

@@ -78,15 +78,32 @@ Set the following Railway variables:
 | `INITIAL_MANAGER_NAME` | `Operations Manager` | Display name for initial Manager |
 | `ALLOW_DEMO_SEED` | `false` | Prevents demo users/bookings from being seeded in staging/production |
 | `VITE_ENABLE_DEMO_LOGIN` | `false` | Keeps demo quick-fill buttons out of the deployed UI & JS bundle |
+| `PAYMENT_PROVIDER` | `stripe` | Enforces live Stripe Checkout in `staging`/`production` (`simulated` is rejected in deployed envs) |
+| `STRIPE_SECRET_KEY` | `sk_live_...` / `sk_test_...` | Required non-placeholder Stripe secret key for Checkout & refunds |
+| `STRIPE_PUBLISHABLE_KEY` | `pk_live_...` / `pk_test_...` | Stripe publishable key exposed via `/api/public/catalog` when `PAYMENT_PROVIDER=stripe` |
+| `STRIPE_WEBHOOK_SECRET` | `whsec_...` | Required Stripe webhook signing secret for `POST /api/webhooks/stripe` |
+| `EMAIL_PROVIDER` | `resend` | Transactional email provider (`mock` in dev/test, `resend` in deployed envs) |
+| `RESEND_API_KEY` | `re_...` | Resend API key for password reset, OTPs, and booking notifications |
+| `EMAIL_FROM` | `Thames & Mayfair Cleaning <no-reply@your-domain.co.uk>` | Verified sender address in Resend |
+| `EMAIL_REPLY_TO` | `support@your-domain.co.uk` | Reply-to address for transactional emails |
+| `R2_ACCOUNT_ID` | *(Cloudflare Account ID)* | Used for S3-compatible R2 endpoint if `R2_ENDPOINT` is not explicitly set |
+| `R2_ACCESS_KEY_ID` | *(R2 API Token Access Key)* | Cloudflare R2 access key for offsite backups |
+| `R2_SECRET_ACCESS_KEY` | *(R2 API Token Secret)* | Cloudflare R2 secret key for AWS SigV4 signing |
+| `R2_BUCKET` | `london-cleaning-backups` | Target Cloudflare R2 bucket name |
+| `R2_ENDPOINT` | `https://<account_id>.r2.cloudflarestorage.com` | Cloudflare R2 S3-compatible endpoint |
+| `R2_BACKUP_PREFIX` | `backups` | Object key prefix inside the R2 bucket |
+| `BACKUP_RETENTION_DAYS` | `30` | Retention window in days for pruning old R2 DB snapshots |
+| `REMINDER_CRON_ENABLED` | `true` | Enables the in-process appointment reminder scheduler (skipped in `NODE_ENV=test`) |
+| `REMINDER_INTERVAL_MS` | `900000` | Reminder polling interval in milliseconds (default: 15 minutes) |
 
 *(Railway automatically injects `PORT` and `RAILWAY_PUBLIC_DOMAIN`, which the Express CORS allowlist automatically trusts over HTTPS. If you attach a custom domain such as `https://app.thamesmayfair.co.uk`, add it to `CORS_ORIGINS`.)*
 
 > **WARNING — `DATA_DIR` vs `DB_PATH` / `UPLOADS_DIR` Precedence:**
 > When `DATA_DIR=/data` (or `RAILWAY_VOLUME_MOUNT_PATH`) is set, the server automatically stores SQLite at `/data/db/cleaning.db` and uploads at `/data/uploads/`. **Never set `DB_PATH` or `UPLOADS_DIR` to paths outside `DATA_DIR` on Railway** (they are local-development overrides only and are commented out in `.env.example`). Because explicit `DB_PATH`/`UPLOADS_DIR` values override `DATA_DIR`, pointing them outside `/data` would write to ephemeral container disk and lose data on redeploy. To prevent silent data loss, the server **refuses to start** in `staging` and `production` if `DB_PATH` or `UPLOADS_DIR` resolves outside `DATA_DIR`/`RAILWAY_VOLUME_MOUNT_PATH`.
 
-#### Initial Manager Password
+#### Initial Manager Password & Account Recovery
 - `INITIAL_MANAGER_PASSWORD` is only used during initial bootstrap when no manager account exists yet. **Remove `INITIAL_MANAGER_PASSWORD` from Railway service variables immediately after verifying first login** so the plaintext credential does not remain stored in environment configuration.
-- *Roadmap note*: Self-service password change and password reset are scheduled for **Phase 4 (`FEA-1`)**. Until that lands, generate a strong unique bootstrap password stored in your team password manager and avoid rotating via ad-hoc manual DB edits.
+- Self-service password change (`POST /api/auth/change-password`), password reset (`POST /api/auth/forgot-password` & `POST /api/auth/reset-password`), email verification (`POST /api/auth/verify-email/request` & `confirm`), and OTP-protected guest booking claiming (`POST /api/auth/claim-guest/request-otp` & `claim-guest`) are active across all accounts. Both password change and password reset increment `users.token_version`, revoking all previously issued JWT sessions immediately.
 
 #### Staging Environment (`NODE_ENV=staging`)
 - Deploy a separate Railway **staging** service tracking the `staging` branch with its own dedicated `/data` volume and its own unique `JWT_SECRET`.
@@ -108,23 +125,26 @@ Set the following Railway variables:
 
 ---
 
-## 4. Operational Notes & Backups
+## 4. Operational Notes, Stripe Webhooks & Backups
 - **Zero-Data-Loss Deploys**: On every boot, `startServer()` runs idempotent SQLite migrations (`CREATE TABLE IF NOT EXISTS` tracked via `schema_migrations`), inserts missing baseline services/add-ons/policies (`INSERT OR IGNORE`), and never overwrites existing prices, bookings, or users.
-- **Graceful Shutdown**: On `SIGTERM` during redeploys, the server closes active HTTP connections and executes `PRAGMA wal_checkpoint(TRUNCATE)` before closing SQLite cleanly.
-- **Simulated Payments**: Online checkout uses `SimulatedStripeProvider` (`4242...` test card approval, `4000...0002` decline). Replace `paymentService.js` with a live Stripe provider before collecting real customer card payments.
+- **Graceful Shutdown**: On `SIGTERM` during redeploys, the server stops the appointment reminder scheduler, closes active HTTP connections, and executes `PRAGMA wal_checkpoint(TRUNCATE)` before closing SQLite cleanly.
+- **Stripe Checkout & Webhooks**: In `staging`/`production`, `PAYMENT_PROVIDER=stripe` is enforced at startup (simulated payments are blocked). Configure a Stripe Webhook pointing to `https://<your-domain>/api/webhooks/stripe` subscribing to `checkout.session.completed`, `payment_intent.succeeded`, `payment_intent.payment_failed`, and `charge.refunded`, and copy the signing secret to `STRIPE_WEBHOOK_SECRET`. Webhook delivery is idempotently deduplicated in `payment_webhook_events`, and managers can reconcile stale pending Stripe sessions via `POST /api/manager/payments/reconcile`.
+- **Appointment Reminder Jobs**: When `REMINDER_CRON_ENABLED=true`, `startServer()` runs `reminderScheduler` every `REMINDER_INTERVAL_MS` ms (default 15 minutes). You can also trigger reminders via an external Railway Cron job using `npm run jobs:reminders`.
 
 ### Backup, Restore & Rollback Checklist
-> **Automation Roadmap (`REL-1`)**: Automated scheduled online SQLite `VACUUM INTO` backups and offsite `/data/uploads` sync/replication will be implemented in **Phases 1 & 4**. Until automated backups are active, follow this manual runbook before every migration or high-risk release.
+- **Local Online SQLite Snapshot**: `npm run backup:db` executes SQLite `VACUUM INTO` and verifies `PRAGMA integrity_check`.
+- **Offsite Cloudflare R2 Backups**: Configure the `R2_*` variables and run `npm run backup:r2` (e.g., on a Railway Cron schedule) to upload verified SQLite snapshots with `.sha256` checksums plus `/data/uploads/` files and prune snapshots older than `BACKUP_RETENTION_DAYS`.
+- **Verify Offsite Restore Integrity**: Run `npm run backup:verify-restore` to download the latest R2 snapshot (or pass `--key=<object-key>`), validate its SHA-256 checksum, and verify `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, and core table presence in an isolated temp DB.
 
 #### Pre-Migration & Pre-Release Checklist
 1. **Test on Staging First**: Merge into `staging`, confirm `.github/workflows/ci.yml` passes, deploy to the Railway staging service, and verify `GET /api/health` plus core booking/cleaner/manager flows.
-2. **Capture a Manual Snapshot**: Before applying schema migrations or risky updates in production, create a consistent SQLite snapshot (using SQLite `VACUUM INTO` to a timestamped backup file or stopping the service so `PRAGMA wal_checkpoint(TRUNCATE)` flushes `-wal`/`-shm` before copying `/data/db/cleaning.db`) and copy `/data/uploads/` to an off-volume location.
-3. **Verify Backup Integrity**: Run `PRAGMA integrity_check;` on the copied snapshot and verify expected row counts (`users`, `bookings`, `payments`) before deploying.
+2. **Capture a Verified Snapshot**: Before applying schema migrations or risky updates in production, run `npm run backup:r2` (or `npm run backup:db`) and verify integrity with `npm run backup:verify-restore`.
+3. **Verify Backup Integrity**: Confirm `integrity=ok`, `fkViolations=0`, and expected row counts (`users`, `bookings`, `payments`) before deploying.
 
 #### Restore & Rollback Expectations
 - **Code-Only Rollback (Additive / Backwards-Compatible Migrations)**: If a release degrades application behavior without incompatible schema mutations, redeploy the previous known-good Railway deployment and verify `GET /api/health`.
-- **Database Rollback (Incompatible / Failed Migration)**: SQLite migrations are currently forward-only (no automated `down` rollback scripts). To roll back a failed schema/data migration:
+- **Database Rollback (Incompatible / Failed Migration)**:
   1. Stop the Railway service to prevent further writes.
-  2. Replace `/data/db/cleaning.db` with the verified pre-migration snapshot and remove any leftover `cleaning.db-wal` / `cleaning.db-shm` files from the failed run (and restore matching `/data/uploads/` files if altered).
+  2. Restore `/data/db/cleaning.db` from the verified pre-migration snapshot and remove any leftover `cleaning.db-wal` / `cleaning.db-shm` files (or for migration `005`, execute `server/src/db/migrations/rollback/005_payments_auth_tokens_and_ops.down.sql` inside a transaction with `PRAGMA foreign_keys = ON` after taking a backup).
   3. Redeploy the previous known-good application revision.
   4. Verify `GET /api/health` returns `200` (`"db": true`, `"journalMode": "wal"`, `"uploadsWritable": true`) and spot-check recent bookings and payments before resuming normal traffic.

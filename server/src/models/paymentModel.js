@@ -5,29 +5,38 @@ export function createPayment({
   bookingId,
   provider = 'simulated_stripe',
   providerPaymentId,
+  providerCheckoutSessionId = null,
+  paymentIntentStatus = null,
   amountPence,
   currency = 'GBP',
   status = 'succeeded',
   cardBrand = null,
   cardLast4 = null,
+  settledAt = null,
+  reconciledAt = null,
   refundedAmountPence = 0,
   refundReason = null,
   refundedAt = null
 }) {
   const res = execute(
     `INSERT INTO payments (
-      booking_id, provider, provider_payment_id, amount_pence, currency,
-      status, card_brand, card_last4, refunded_amount_pence, refund_reason, refunded_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      booking_id, provider, provider_payment_id, provider_checkout_session_id,
+      payment_intent_status, amount_pence, currency, status, card_brand, card_last4,
+      settled_at, reconciled_at, refunded_amount_pence, refund_reason, refunded_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       bookingId,
       provider,
       providerPaymentId,
+      providerCheckoutSessionId,
+      paymentIntentStatus,
       amountPence,
       currency,
       status,
       cardBrand,
       cardLast4,
+      settledAt,
+      reconciledAt,
       refundedAmountPence,
       refundReason,
       refundedAt
@@ -53,9 +62,44 @@ export function findPaymentByProviderId(providerPaymentId) {
   ]);
 }
 
+export function findPaymentByCheckoutSessionId(sessionId) {
+  if (!sessionId) return null;
+  return queryGet(
+    'SELECT * FROM payments WHERE provider_checkout_session_id = ?',
+    [String(sessionId).trim()]
+  );
+}
+
 export function updatePayment(id, fields = {}, options = {}) {
+  const camelAliases = {
+    providerPaymentId: 'provider_payment_id',
+    providerCheckoutSessionId: 'provider_checkout_session_id',
+    paymentIntentStatus: 'payment_intent_status',
+    cardBrand: 'card_brand',
+    cardLast4: 'card_last4',
+    settledAt: 'settled_at',
+    reconciledAt: 'reconciled_at',
+    refundedAmountPence: 'refunded_amount_pence',
+    refundReason: 'refund_reason',
+    refundedAt: 'refunded_at'
+  };
+
+  const normalizedFields = { ...fields };
+  for (const [camel, snake] of Object.entries(camelAliases)) {
+    if (normalizedFields[snake] === undefined && normalizedFields[camel] !== undefined) {
+      normalizedFields[snake] = normalizedFields[camel];
+    }
+  }
+
   const allowed = [
     'status',
+    'provider_payment_id',
+    'provider_checkout_session_id',
+    'payment_intent_status',
+    'card_brand',
+    'card_last4',
+    'settled_at',
+    'reconciled_at',
     'refunded_amount_pence',
     'refund_reason',
     'refunded_at'
@@ -64,9 +108,9 @@ export function updatePayment(id, fields = {}, options = {}) {
   const params = [];
 
   for (const key of allowed) {
-    if (fields[key] !== undefined) {
+    if (normalizedFields[key] !== undefined) {
       sets.push(`${key} = ?`);
-      params.push(fields[key]);
+      params.push(normalizedFields[key]);
     }
   }
   if (sets.length === 0) return findPaymentById(id);
@@ -173,6 +217,28 @@ export function findRefundByIdempotencyKey(paymentId, idempotencyKey) {
   return queryGet(
     'SELECT * FROM refunds WHERE payment_id = ? AND idempotency_key = ?',
     [paymentId, String(idempotencyKey).trim()]
+  );
+}
+
+export function findRefundByProviderRefundId(providerRefundId) {
+  if (!providerRefundId) return null;
+  return queryGet('SELECT * FROM refunds WHERE provider_refund_id = ?', [
+    String(providerRefundId).trim()
+  ]);
+}
+
+export function listStalePendingStripePayments({ olderThanMinutes = 15 } = {}) {
+  const minutes = Math.max(0, Number(olderThanMinutes) || 0);
+  const cutoffIso = new Date(Date.now() - minutes * 60_000).toISOString();
+  return queryAll(
+    `SELECT p.*, b.reference_code, b.status AS booking_status
+     FROM payments p
+     JOIN bookings b ON b.id = p.booking_id
+     WHERE p.provider = 'stripe'
+       AND p.status = 'pending'
+       AND datetime(p.created_at) <= datetime(?)
+     ORDER BY p.created_at ASC, p.id ASC`,
+    [cutoffIso]
   );
 }
 

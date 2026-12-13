@@ -81,7 +81,8 @@ export function updateUser(id, fields = {}) {
     'default_address',
     'default_postcode',
     'is_active',
-    'password_hash'
+    'password_hash',
+    'email_verified_at'
   ];
   const sets = [];
   const params = [];
@@ -108,6 +109,20 @@ export function bumpTokenVersion(userId) {
          updated_at = datetime('now')
      WHERE id = ?`,
     [userId]
+  );
+  return findById(userId);
+}
+
+export function markEmailVerified(
+  userId,
+  verifiedAt = new Date().toISOString()
+) {
+  execute(
+    `UPDATE users
+     SET email_verified_at = COALESCE(email_verified_at, ?),
+         updated_at = datetime('now')
+     WHERE id = ?`,
+    [verifiedAt, userId]
   );
   return findById(userId);
 }

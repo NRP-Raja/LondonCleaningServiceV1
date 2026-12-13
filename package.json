@@ -16,6 +16,9 @@
     "migrate": "npm --prefix server run migrate",
     "seed": "npm --prefix server run seed",
     "backup:db": "node scripts/backup-db.mjs",
+    "backup:r2": "node scripts/backup-offsite-r2.mjs",
+    "backup:verify-restore": "node scripts/verify-restore-r2.mjs",
+    "jobs:reminders": "node scripts/run-reminders.mjs",
     "test": "npm --prefix server test"
   }
 }

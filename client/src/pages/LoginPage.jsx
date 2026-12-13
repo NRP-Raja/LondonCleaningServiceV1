@@ -1,20 +1,35 @@
 import { useEffect, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { AlertCircle, ArrowRight, ShieldCheck } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  ArrowRight,
+  CheckCircle2,
+  KeyRound,
+  ShieldCheck
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext.jsx';
-import { api } from '../api/client.js';
+import { forgotPassword, resetPassword } from '../api/client.js';
 import DemoCredentialsHint from '../components/DemoCredentialsHint.jsx';
 import { getDashboardPathForRole } from '../components/ProtectedRoute.jsx';
+
+function resolveModeFromParams(modeParam) {
+  if (modeParam === 'register') return 'register';
+  if (modeParam === 'reset') return 'reset';
+  if (modeParam === 'forgot') return 'forgot';
+  return 'login';
+}
 
 export default function LoginPage() {
   const { user, login, register } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const initialMode =
-    searchParams.get('mode') === 'register' ? 'register' : 'login';
-  const [mode, setMode] = useState(initialMode);
+  const urlMode = searchParams.get('mode');
+  const urlToken = String(searchParams.get('token') || '').trim();
+
+  const [mode, setMode] = useState(() => resolveModeFromParams(urlMode));
 
   const [email, setEmail] = useState(
     String(location.state?.email || '').trim()
@@ -28,8 +43,30 @@ export default function LoginPage() {
     String(location.state?.referenceCode || '').trim()
   );
 
+  // Forgot & reset password state
+  const [resetToken, setResetToken] = useState(urlToken);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [statusMessage, setStatusMessage] = useState('');
+
+  useEffect(() => {
+    if (urlMode === 'reset') {
+      setMode('reset');
+      if (urlToken) {
+        setResetToken(urlToken);
+      }
+      setError('');
+    } else if (urlMode === 'register') {
+      setMode('register');
+      setError('');
+    } else if (urlMode === 'forgot') {
+      setMode('forgot');
+      setError('');
+    }
+  }, [urlMode, urlToken]);
 
   useEffect(() => {
     if (user) {
@@ -39,9 +76,17 @@ export default function LoginPage() {
     }
   }, [user, navigate, location.state]);
 
-  function handleDemoSelect(acct) {
-    setMode('login');
+  function switchMode(nextMode) {
+    setMode(nextMode);
     setError('');
+    setStatusMessage('');
+    if (nextMode === 'login' && (urlMode === 'reset' || urlMode === 'forgot')) {
+      setSearchParams({}, { replace: true });
+    }
+  }
+
+  function handleDemoSelect(acct) {
+    switchMode('login');
     setEmail(acct.email);
     setPassword(acct.password);
   }
@@ -49,6 +94,63 @@ export default function LoginPage() {
   async function handleSubmit(e) {
     e.preventDefault();
     setError('');
+    setStatusMessage('');
+
+    if (mode === 'forgot') {
+      const cleanEmail = email.trim();
+      if (!cleanEmail) {
+        setError('Please enter your email address.');
+        return;
+      }
+      setSubmitting(true);
+      try {
+        await forgotPassword(cleanEmail);
+        setStatusMessage(
+          'If an active account matches that email address, password reset instructions have been sent.'
+        );
+      } catch (err) {
+        setError(err.message || 'Unable to process password reset request.');
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    if (mode === 'reset') {
+      const cleanToken = resetToken.trim();
+      if (!cleanToken) {
+        setError('Please enter your password reset token.');
+        return;
+      }
+      if (newPassword.length < 12) {
+        setError('Password must be at least 12 characters.');
+        return;
+      }
+      if (newPassword !== confirmNewPassword) {
+        setError('New password and confirmation do not match.');
+        return;
+      }
+      setSubmitting(true);
+      try {
+        await resetPassword({ token: cleanToken, password: newPassword });
+        setResetToken('');
+        setNewPassword('');
+        setConfirmNewPassword('');
+        setPassword('');
+        setSearchParams({}, { replace: true });
+        setMode('login');
+        setStatusMessage(
+          'Your password has been reset. Please sign in with your new password.'
+        );
+      } catch (err) {
+        setError(
+          err.message || 'Invalid or expired reset token. Please request a new reset link.'
+        );
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
 
     if (mode === 'register' && password.length < 12) {
       setError('Password must be at least 12 characters.');
@@ -71,17 +173,13 @@ export default function LoginPage() {
           default_postcode: defaultPostcode.trim() || undefined
         });
 
-        // Only claim a guest booking when an explicit reference code was supplied
         const cleanGuestRef = guestRef.trim();
         if (cleanGuestRef) {
-          try {
-            await api.post('/api/auth/claim-guest', {
-              reference_code: cleanGuestRef,
-              email: email.trim()
-            });
-          } catch {
-            // Non-blocking: customer can still claim from dashboard
-          }
+          navigate('/customer', {
+            replace: true,
+            state: { openClaimRef: cleanGuestRef }
+          });
+          return;
         }
       }
 
@@ -96,49 +194,64 @@ export default function LoginPage() {
     }
   }
 
+  const headerTitle =
+    mode === 'register'
+      ? 'Create customer account'
+      : mode === 'forgot'
+        ? 'Recover your password'
+        : mode === 'reset'
+          ? 'Set a new password'
+          : 'Sign in to your account';
+
+  const headerSubtitle =
+    mode === 'register'
+      ? 'Manage upcoming London appointments, reschedules, and invoices.'
+      : mode === 'forgot'
+        ? 'Enter your account email and we will send reset instructions if an active account exists.'
+        : mode === 'reset'
+          ? 'Enter your reset token and choose a new password of at least 12 characters.'
+          : 'Access bookings, cleaner schedules, or Mayfair dispatch operations.';
+
   return (
     <div className="auth-page">
       <div className="auth-shell">
         <div className="auth-header">
           <span className="auth-eyebrow">Thames &amp; Mayfair Portal</span>
-          <h1>
-            {mode === 'login' ? 'Sign in to your account' : 'Create customer account'}
-          </h1>
-          <p className="text-sage">
-            {mode === 'login'
-              ? 'Access bookings, cleaner schedules, or Mayfair dispatch operations.'
-              : 'Manage upcoming London appointments, reschedules, and invoices.'}
-          </p>
+          <h1>{headerTitle}</h1>
+          <p className="text-sage">{headerSubtitle}</p>
         </div>
 
         <div className="card">
           <div className="card-body stack-md">
-            <div className="auth-mode-tabs" role="tablist" aria-label="Authentication mode">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === 'login'}
-                className={`auth-mode-tab ${mode === 'login' ? 'active' : ''}`}
-                onClick={() => {
-                  setMode('login');
-                  setError('');
-                }}
-              >
-                Sign In
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === 'register'}
-                className={`auth-mode-tab ${mode === 'register' ? 'active' : ''}`}
-                onClick={() => {
-                  setMode('register');
-                  setError('');
-                }}
-              >
-                Register Customer
-              </button>
-            </div>
+            {(mode === 'login' || mode === 'register') && (
+              <div className="auth-mode-tabs" role="tablist" aria-label="Authentication mode">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === 'login'}
+                  className={`auth-mode-tab ${mode === 'login' ? 'active' : ''}`}
+                  onClick={() => switchMode('login')}
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === 'register'}
+                  className={`auth-mode-tab ${mode === 'register' ? 'active' : ''}`}
+                  onClick={() => switchMode('register')}
+                >
+                  Register Customer
+                </button>
+              </div>
+            )}
+
+            {statusMessage && (
+              <div className="alert alert-success" role="status">
+                <CheckCircle2 size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+                <span>{statusMessage}</span>
+              </div>
+            )}
 
             {error && (
               <div className="alert alert-error" role="alert">
@@ -210,44 +323,61 @@ export default function LoginPage() {
                 </>
               )}
 
-              <div className="field">
-                <label className="label" htmlFor="auth-email">
-                  Email address
-                </label>
-                <input
-                  id="auth-email"
-                  type="email"
-                  className="input"
-                  autoComplete="email"
-                  placeholder="name@example.co.uk"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  required
-                />
-              </div>
+              {(mode === 'login' || mode === 'register' || mode === 'forgot') && (
+                <div className="field">
+                  <label className="label" htmlFor="auth-email">
+                    Email address
+                  </label>
+                  <input
+                    id="auth-email"
+                    type="email"
+                    className="input"
+                    autoComplete="email"
+                    placeholder="name@example.co.uk"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    required
+                  />
+                </div>
+              )}
 
-              <div className="field">
-                <label className="label" htmlFor="auth-password">
-                  Password
-                </label>
-                <input
-                  id="auth-password"
-                  type="password"
-                  className="input"
-                  autoComplete={
-                    mode === 'login' ? 'current-password' : 'new-password'
-                  }
-                  placeholder={
-                    mode === 'login'
-                      ? 'Enter your password'
-                      : 'Minimum 12 characters'
-                  }
-                  minLength={mode === 'register' ? 12 : undefined}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  required
-                />
-              </div>
+              {(mode === 'login' || mode === 'register') && (
+                <div className="field">
+                  <div className="cluster-between">
+                    <label className="label" htmlFor="auth-password">
+                      Password
+                    </label>
+                    {mode === 'login' && (
+                      <button
+                        id="auth-forgot-password-link"
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ padding: '0.15rem 0.4rem', fontSize: '0.8rem' }}
+                        onClick={() => switchMode('forgot')}
+                      >
+                        Forgot password?
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    id="auth-password"
+                    type="password"
+                    className="input"
+                    autoComplete={
+                      mode === 'login' ? 'current-password' : 'new-password'
+                    }
+                    placeholder={
+                      mode === 'login'
+                        ? 'Enter your password'
+                        : 'Minimum 12 characters'
+                    }
+                    minLength={mode === 'register' ? 12 : undefined}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    required
+                  />
+                </div>
+              )}
 
               {mode === 'register' && (
                 <div className="field">
@@ -258,20 +388,88 @@ export default function LoginPage() {
                     id="auth-guest-ref"
                     type="text"
                     className="input"
-                    placeholder="e.g. TMC-2026-1008 to link an existing booking"
+                    placeholder="e.g. TMC-2026-1008 to link after OTP verification"
                     value={guestRef}
                     onChange={(e) => setGuestRef(e.target.value)}
                   />
                 </div>
               )}
 
+              {mode === 'reset' && (
+                <>
+                  <div className="field">
+                    <label className="label" htmlFor="reset-token-input">
+                      Password Reset Token
+                    </label>
+                    <input
+                      id="reset-token-input"
+                      type="text"
+                      className="input tabular-nums"
+                      placeholder="Paste the reset token from your email"
+                      value={resetToken}
+                      onChange={(e) => setResetToken(e.target.value)}
+                      required
+                    />
+                  </div>
+
+                  <div className="field">
+                    <label className="label" htmlFor="reset-new-password">
+                      New Password
+                    </label>
+                    <input
+                      id="reset-new-password"
+                      type="password"
+                      className="input"
+                      autoComplete="new-password"
+                      minLength={12}
+                      placeholder="Minimum 12 characters"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      required
+                    />
+                    <span className="text-muted" style={{ fontSize: '0.78rem' }}>
+                      Password policy: minimum 12 characters; mix uppercase,
+                      lowercase, numbers, or symbols and avoid common passwords.
+                    </span>
+                  </div>
+
+                  <div className="field">
+                    <label className="label" htmlFor="reset-confirm-password">
+                      Confirm New Password
+                    </label>
+                    <input
+                      id="reset-confirm-password"
+                      type="password"
+                      className="input"
+                      autoComplete="new-password"
+                      minLength={12}
+                      placeholder="Re-enter new password"
+                      value={confirmNewPassword}
+                      onChange={(e) => setConfirmNewPassword(e.target.value)}
+                      required
+                    />
+                  </div>
+                </>
+              )}
+
               <button
+                id="auth-submit-btn"
                 type="submit"
                 className="btn btn-primary btn-lg btn-block"
                 disabled={submitting}
               >
                 {submitting ? (
                   'Please wait...'
+                ) : mode === 'forgot' ? (
+                  <>
+                    <span>Send Reset Instructions</span>
+                    <ArrowRight size={17} />
+                  </>
+                ) : mode === 'reset' ? (
+                  <>
+                    <KeyRound size={17} />
+                    <span>Reset Password</span>
+                  </>
                 ) : (
                   <>
                     <span>
@@ -281,6 +479,40 @@ export default function LoginPage() {
                   </>
                 )}
               </button>
+
+              {(mode === 'forgot' || mode === 'reset') && (
+                <div className="cluster-between" style={{ paddingTop: '0.25rem' }}>
+                  <button
+                    id="auth-back-to-login-btn"
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => switchMode('login')}
+                  >
+                    <ArrowLeft size={15} />
+                    <span>Back to Sign In</span>
+                  </button>
+
+                  {mode === 'forgot' ? (
+                    <button
+                      id="auth-enter-reset-token-btn"
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => switchMode('reset')}
+                    >
+                      <span>Have a reset token?</span>
+                    </button>
+                  ) : (
+                    <button
+                      id="auth-request-new-reset-btn"
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => switchMode('forgot')}
+                    >
+                      <span>Request a new token</span>
+                    </button>
+                  )}
+                </div>
+              )}
             </form>
 
             {(import.meta.env.DEV ||

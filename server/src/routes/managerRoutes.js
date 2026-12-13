@@ -35,6 +35,7 @@ router.get('/settings', managerController.getSettings);
 router.put('/settings', managerController.updateSettings);
 
 router.get('/financials', managerController.getFinancials);
+router.post('/payments/reconcile', managerController.reconcilePayments);
 router.post('/payments/:id/refund', managerController.refundPaymentById);
 
 router.get('/reports', managerController.listReports);
