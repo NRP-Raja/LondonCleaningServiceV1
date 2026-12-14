@@ -8,14 +8,25 @@ Build, harden, and maintain **Thames & Mayfair Cleaning** as a secure, reliable,
 ## 2. Verified Baseline Stack (Inspect Code First)
 **Always inspect actual source files before making assumptions.** Never guess routes, schema columns, constraints, env vars, or test coverage from docs.
 
-- **Backend (`server/`)**: Node.js 22 (`.nvmrc`: `22`, `engines >=22.13.0`), Express 4, built-in `node:sqlite` (`DatabaseSync`, WAL mode, `PRAGMA foreign_keys = ON`, `SAVEPOINT` transactions), `bcryptjs`, `jsonwebtoken`, `cookie-parser`, `helmet`, `cors`, `multer`, `xlsx` *(to be replaced by `exceljs` in Phase 2 / `SEC-7`)*.
+- **Backend (`server/`)**: Node.js 22 (`.nvmrc`: `22`, `engines >=22.13.0`), Express 4, built-in `node:sqlite` (`DatabaseSync`, WAL mode, `PRAGMA foreign_keys = ON`, `SAVEPOINT` transactions), `bcryptjs`, `jsonwebtoken`, `cookie-parser`, `helmet`, `cors`, `multer`, `exceljs`, `stripe`.
 - **Frontend (`client/`)**: React 19, React Router 7, Vite 6, `lucide-react`, Vanilla CSS (`client/src/styles/`).
-- **Tests (`server/tests/`)**: Vitest 3 + Supertest 7 (`fileParallelism: false`, in-memory `:memory:` SQLite).
+- **Tests (`server/tests/`, `e2e/`)**: Vitest 5 + Supertest 7 (`fileParallelism: false`, in-memory `:memory:` SQLite) and Playwright (`@playwright/test`, isolated temp `DATA_DIR` server serving `client/dist/`).
 - **Deployment & CI**: Railway (`railway.json`, persistent `/data` volume, `GET /api/health`) and GitHub Actions (`.github/workflows/ci.yml`).
-- **Baseline Notes**: Current code uses MVC + services (`routes/`, `controllers/`, `services/`, `models/`) evolving incrementally toward a Modular Monolith; payments (`paymentService.js`) and emails (`notificationService.js`) are simulated until live provider integration (`FEA-2`).
+- **Architecture Layout**: Backend code is organised as a Modular Monolith under `server/src/modules/*` (`audit`, `auth`, `bookings`, `scheduling`, `assignments`, `staff`, `customers`, `payments`, `notifications`, `reporting`), with compatibility re-export shims preserved in `server/src/routes/`, `controllers/`, `services/`, and `models/`. Live Stripe Checkout and Resend email integrations are supported alongside `simulated`/`mock` dev & test modes.
 
 ## 3. Architecture
-- Evolve the backend into a **Modular Monolith by business capability** (Auth/Users, Bookings, Scheduling/Availability, Payments/Refunds, Notifications, Operations/Exports) with clear HTTP, service, and persistence boundaries.
+- Backend is structured as a **Modular Monolith by business capability** under `server/src/modules/`:
+  - `server/src/modules/audit/` (`auditRepository.js`, `index.js`)
+  - `server/src/modules/auth/` (`userRepository.js`, `authTokenRepository.js`, `revokedTokenRepository.js`, `authService.js`, `authController.js`, `authRoutes.js`, `index.js`)
+  - `server/src/modules/bookings/` (`bookingRepository.js`, `bookingSerializers.js`, `bookingService.js`, `publicBookingController.js`, `customerController.js`, `publicRoutes.js`, `customerRoutes.js`, `index.js`)
+  - `server/src/modules/scheduling/` (`serviceRepository.js`, `availabilityRepository.js`, `policyService.js`, `pricingService.js`, `index.js`)
+  - `server/src/modules/assignments/` (`assignmentRepository.js`, `assignmentService.js`, `index.js`)
+  - `server/src/modules/staff/` (`staffRepository.js`, `staffService.js`, `cleanerController.js`, `cleanerRoutes.js`, `index.js`)
+  - `server/src/modules/customers/` (`customerRepository.js`, `customerAdminService.js`, `index.js`)
+  - `server/src/modules/payments/` (`paymentRepository.js`, `idempotencyRepository.js`, `webhookEventRepository.js`, `paymentService.js`, `webhookService.js`, `webhookController.js`, `webhookRoutes.js`, `index.js`)
+  - `server/src/modules/notifications/` (`notificationRepository.js`, `emailDeliveryRepository.js`, `emailService.js`, `notificationService.js`, `notificationController.js`, `notificationRoutes.js`, `index.js`)
+  - `server/src/modules/reporting/` (`jobReportRepository.js`, `uploadRepository.js`, `reportingRepository.js`, `exportService.js`, `reportingService.js`, `managerAdminService.js`, `managerController.js`, `managerRoutes.js`, `uploadController.js`, `uploadRoutes.js`, `index.js`)
+- **Controller Boundary**: HTTP controllers (`server/src/controllers/*.js` and `server/src/modules/**/*Controller*.js`) must **never** import `config/db.js` directly; all persistence goes through module repositories/services.
 - Keep all pricing, VAT, policy cutoffs, workflow transitions, and authorisation checks **server-authoritative**; frontend validation is UX only.
 - Keep changes small, cohesive, and scoped; avoid unrelated rewrites.
 
@@ -50,7 +61,7 @@ Build, harden, and maintain **Thames & Mayfair Cleaning** as a secure, reliable,
   6. Repeated payment webhook delivery does not create duplicate payment effects.
   7. Cancellation, reassignment, and rescheduling remain consistent when requests overlap.
   8. Invalid status transitions and malformed inputs are rejected safely.
-- Always run `npm test` and `npm run build:client` and report exact observed outputs.
+- Always run `npm test` (Vitest unit/integration/security/architecture suite), `npm run build:client`, and `npm run test:e2e` (Playwright browser E2E suite after `npm run build:client`) and report exact observed outputs.
 
 ## 8. GitHub Workflow
 - **Never work directly on `main`.** Branch from `main` using `feature/`, `fix/`, `security/`, `test/`, `ops/`, or `refactor/`.

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -14,9 +14,11 @@ import {
   requestEmailVerification
 } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
+import { useModalA11y } from '../hooks/useModalA11y.js';
 
 export default function AccountSecurityModal({ isOpen, onClose }) {
   const { user, updateUser, refreshUser } = useAuth();
+  const modalRef = useRef(null);
 
   // Email verification state
   const [otpSent, setOtpSent] = useState(false);
@@ -47,16 +49,7 @@ export default function AccountSecurityModal({ isOpen, onClose }) {
     setConfirmPassword('');
   }, [isOpen]);
 
-  useEffect(() => {
-    if (!isOpen) return undefined;
-    function handleKeyDown(e) {
-      if (e.key === 'Escape') {
-        onClose();
-      }
-    }
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+  useModalA11y(isOpen && Boolean(user), onClose, modalRef);
 
   if (!isOpen || !user) {
     return null;
@@ -171,7 +164,12 @@ export default function AccountSecurityModal({ isOpen, onClose }) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={modalRef}
+        tabIndex={-1}
+        className="modal-panel"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
           <div>
             <span className="eyebrow-brass">Account Protection</span>

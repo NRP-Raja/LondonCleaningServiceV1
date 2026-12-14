@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import {
   AlertCircle,
@@ -28,6 +28,7 @@ import {
   resolveAssetUrl
 } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
+import { useModalA11y } from '../hooks/useModalA11y.js';
 import StatusBadge from '../components/StatusBadge.jsx';
 
 const TIME_SLOTS = ['08:30', '09:30', '11:00', '13:00', '15:00'];
@@ -124,6 +125,18 @@ export default function CustomerDashboard() {
 
   // Photo Lightbox
   const [lightboxPhoto, setLightboxPhoto] = useState(null);
+
+  const detailModalRef = useRef(null);
+  const rescheduleModalRef = useRef(null);
+  const cancelModalRef = useRef(null);
+  const claimModalRef = useRef(null);
+  const lightboxModalRef = useRef(null);
+
+  useModalA11y(Boolean(detailBooking), () => setDetailBooking(null), detailModalRef);
+  useModalA11y(Boolean(rescheduleTarget), () => setRescheduleTarget(null), rescheduleModalRef);
+  useModalA11y(Boolean(cancelTarget), () => setCancelTarget(null), cancelModalRef);
+  useModalA11y(showClaimModal, () => setShowClaimModal(false), claimModalRef);
+  useModalA11y(Boolean(lightboxPhoto), () => setLightboxPhoto(null), lightboxModalRef);
 
   const loadBookings = useCallback(async () => {
     setError('');
@@ -716,6 +729,7 @@ export default function CustomerDashboard() {
                                 type="button"
                                 className="report-thumb-btn"
                                 onClick={() => setLightboxPhoto(rep)}
+                                aria-label={`Enlarge photo: ${rep.title}`}
                                 title="Click to enlarge photo"
                               >
                                 <img
@@ -809,7 +823,12 @@ export default function CustomerDashboard() {
           aria-labelledby="detail-modal-title"
           onClick={() => setDetailBooking(null)}
         >
-          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+          <div
+            ref={detailModalRef}
+            tabIndex={-1}
+            className="modal-panel"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="modal-header">
               <div>
                 <span className="eyebrow-brass">Appointment Log</span>
@@ -821,7 +840,7 @@ export default function CustomerDashboard() {
                 onClick={() => setDetailBooking(null)}
                 aria-label="Close modal"
               >
-                <X size={18} />
+                <X size={18} aria-hidden="true" />
               </button>
             </div>
             <div className="modal-body stack-md">
@@ -870,7 +889,7 @@ export default function CustomerDashboard() {
           aria-modal="true"
           aria-labelledby="customer-reschedule-title"
         >
-          <div className="modal-panel">
+          <div ref={rescheduleModalRef} tabIndex={-1} className="modal-panel">
             <div className="modal-header">
               <h3 id="customer-reschedule-title">
                 Reschedule {rescheduleTarget.reference_code}
@@ -881,7 +900,7 @@ export default function CustomerDashboard() {
                 onClick={() => setRescheduleTarget(null)}
                 aria-label="Close modal"
               >
-                <X size={18} />
+                <X size={18} aria-hidden="true" />
               </button>
             </div>
 
@@ -980,7 +999,7 @@ export default function CustomerDashboard() {
           aria-modal="true"
           aria-labelledby="customer-cancel-title"
         >
-          <div className="modal-panel">
+          <div ref={cancelModalRef} tabIndex={-1} className="modal-panel">
             <div className="modal-header">
               <h3 id="customer-cancel-title">
                 Cancel {cancelTarget.reference_code}
@@ -991,7 +1010,7 @@ export default function CustomerDashboard() {
                 onClick={() => setCancelTarget(null)}
                 aria-label="Close modal"
               >
-                <X size={18} />
+                <X size={18} aria-hidden="true" />
               </button>
             </div>
 
@@ -1077,7 +1096,12 @@ export default function CustomerDashboard() {
             if (e.target === e.currentTarget) setShowClaimModal(false);
           }}
         >
-          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+          <div
+            ref={claimModalRef}
+            tabIndex={-1}
+            className="modal-panel"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="modal-header">
               <div>
                 <span className="eyebrow-brass">Step {claimStep} of 2</span>
@@ -1089,7 +1113,7 @@ export default function CustomerDashboard() {
                 onClick={() => setShowClaimModal(false)}
                 aria-label="Close modal"
               >
-                <X size={18} />
+                <X size={18} aria-hidden="true" />
               </button>
             </div>
 
@@ -1258,18 +1282,24 @@ export default function CustomerDashboard() {
           className="modal-backdrop"
           role="dialog"
           aria-modal="true"
+          aria-labelledby="customer-lightbox-title"
           onClick={() => setLightboxPhoto(null)}
         >
-          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+          <div
+            ref={lightboxModalRef}
+            tabIndex={-1}
+            className="modal-panel"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="modal-header">
-              <h3>{lightboxPhoto.title}</h3>
+              <h3 id="customer-lightbox-title">{lightboxPhoto.title}</h3>
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
                 onClick={() => setLightboxPhoto(null)}
                 aria-label="Close photo"
               >
-                <X size={18} />
+                <X size={18} aria-hidden="true" />
               </button>
             </div>
             <div className="modal-body stack-sm">

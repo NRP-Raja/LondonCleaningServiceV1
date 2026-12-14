@@ -19,6 +19,10 @@
     "backup:r2": "node scripts/backup-offsite-r2.mjs",
     "backup:verify-restore": "node scripts/verify-restore-r2.mjs",
     "jobs:reminders": "node scripts/run-reminders.mjs",
-    "test": "npm --prefix server test"
+    "test": "npm --prefix server test",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.0"
   }
 }

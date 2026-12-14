@@ -26,6 +26,9 @@ server/uploads/*
 # Build & test artifacts
 client/dist/
 coverage/
+test-results/
+playwright-report/
+playwright/.cache/
 *.log
 
 # OS & editor files

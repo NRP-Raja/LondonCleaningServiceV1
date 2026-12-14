@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import process from 'node:process';
 
 const children = [];
@@ -28,7 +28,18 @@ function shutdown(exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   for (const child of children) {
-    if (!child.killed) {
+    if (!child || child.killed || child.exitCode !== null || child.signalCode !== null) {
+      continue;
+    }
+    if (process.platform === 'win32' && child.pid) {
+      try {
+        spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+          stdio: 'ignore'
+        });
+      } catch {
+        // Ignore if process already exited
+      }
+    } else {
       child.kill('SIGTERM');
     }
   }

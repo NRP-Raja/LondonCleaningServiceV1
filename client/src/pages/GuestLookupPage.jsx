@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import {
   AlertCircle,
@@ -29,6 +29,7 @@ import {
   resolveAssetUrl
 } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
+import { useModalA11y } from '../hooks/useModalA11y.js';
 import StatusBadge from '../components/StatusBadge.jsx';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -126,6 +127,26 @@ export default function GuestLookupPage() {
 
   // Lightbox photo modal
   const [lightboxPhoto, setLightboxPhoto] = useState(null);
+
+  const rescheduleModalRef = useRef(null);
+  const cancelModalRef = useRef(null);
+  const lightboxModalRef = useRef(null);
+
+  useModalA11y(
+    Boolean(showReschedule && booking),
+    () => setShowReschedule(false),
+    rescheduleModalRef
+  );
+  useModalA11y(
+    Boolean(showCancel && booking),
+    () => setShowCancel(false),
+    cancelModalRef
+  );
+  useModalA11y(
+    Boolean(lightboxPhoto),
+    () => setLightboxPhoto(null),
+    lightboxModalRef
+  );
 
   const performLookup = useCallback(async (refVal, emailVal) => {
     const cleanRef = String(refVal || '').trim().toUpperCase();
@@ -694,6 +715,7 @@ export default function GuestLookupPage() {
                               type="button"
                               className="report-thumb-btn"
                               onClick={() => setLightboxPhoto(rep)}
+                              aria-label={`Enlarge completion photo: ${rep.title}`}
                               title="Enlarge completion photo"
                             >
                               <img
@@ -975,7 +997,7 @@ export default function GuestLookupPage() {
           aria-modal="true"
           aria-labelledby="guest-reschedule-title"
         >
-          <div className="modal-panel">
+          <div ref={rescheduleModalRef} tabIndex={-1} className="modal-panel">
             <div className="modal-header">
               <h3 id="guest-reschedule-title">
                 Reschedule {booking.reference_code}
@@ -986,7 +1008,7 @@ export default function GuestLookupPage() {
                 onClick={() => setShowReschedule(false)}
                 aria-label="Close modal"
               >
-                <X size={18} />
+                <X size={18} aria-hidden="true" />
               </button>
             </div>
 
@@ -1085,7 +1107,7 @@ export default function GuestLookupPage() {
           aria-modal="true"
           aria-labelledby="guest-cancel-title"
         >
-          <div className="modal-panel">
+          <div ref={cancelModalRef} tabIndex={-1} className="modal-panel">
             <div className="modal-header">
               <h3 id="guest-cancel-title">Cancel {booking.reference_code}</h3>
               <button
@@ -1094,7 +1116,7 @@ export default function GuestLookupPage() {
                 onClick={() => setShowCancel(false)}
                 aria-label="Close modal"
               >
-                <X size={18} />
+                <X size={18} aria-hidden="true" />
               </button>
             </div>
 
@@ -1167,18 +1189,24 @@ export default function GuestLookupPage() {
           className="modal-backdrop"
           role="dialog"
           aria-modal="true"
+          aria-labelledby="guest-lightbox-title"
           onClick={() => setLightboxPhoto(null)}
         >
-          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+          <div
+            ref={lightboxModalRef}
+            tabIndex={-1}
+            className="modal-panel"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="modal-header">
-              <h3>{lightboxPhoto.title}</h3>
+              <h3 id="guest-lightbox-title">{lightboxPhoto.title}</h3>
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
                 onClick={() => setLightboxPhoto(null)}
                 aria-label="Close image preview"
               >
-                <X size={18} />
+                <X size={18} aria-hidden="true" />
               </button>
             </div>
             <div className="modal-body stack-sm">

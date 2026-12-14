@@ -11,7 +11,7 @@ Before initializing or pushing to GitHub, verify that sensitive files are ignore
 - `.env` and `.env.*` (only `.env.example` is tracked)
 - `server/data/*.db`, `*.db-wal`, `*.db-shm` (runtime SQLite databases and WAL journals)
 - `server/uploads/*` (only `server/uploads/.gitkeep` is tracked)
-- `node_modules/` and `client/dist/`
+- `node_modules/`, `client/dist/`, `test-results/`, `playwright-report/`, and `playwright/.cache/`
 
 Test locally:
 ```bash
@@ -137,9 +137,16 @@ Set the following Railway variables:
 - **Verify Offsite Restore Integrity**: Run `npm run backup:verify-restore` to download the latest R2 snapshot (or pass `--key=<object-key>`), validate its SHA-256 checksum, and verify `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, and core table presence in an isolated temp DB.
 
 #### Pre-Migration & Pre-Release Checklist
-1. **Test on Staging First**: Merge into `staging`, confirm `.github/workflows/ci.yml` passes, deploy to the Railway staging service, and verify `GET /api/health` plus core booking/cleaner/manager flows.
-2. **Capture a Verified Snapshot**: Before applying schema migrations or risky updates in production, run `npm run backup:r2` (or `npm run backup:db`) and verify integrity with `npm run backup:verify-restore`.
-3. **Verify Backup Integrity**: Confirm `integrity=ok`, `fkViolations=0`, and expected row counts (`users`, `bookings`, `payments`) before deploying.
+1. **Build & Run Automated Suites Locally**:
+   ```bash
+   npm run build:client
+   npm test
+   npm run test:e2e
+   ```
+   (`npm run test:e2e` launches Playwright against `e2e/start-e2e-server.mjs`, which serves the built `client/dist/` bundle over an isolated temporary `DATA_DIR` in `os.tmpdir()` and cleans up on exit.)
+2. **Test on Staging First**: Merge into `staging`, confirm `.github/workflows/ci.yml` passes, deploy to the Railway staging service, and verify `GET /api/health` plus core booking/cleaner/manager flows.
+3. **Capture a Verified Snapshot**: Before applying schema migrations or risky updates in production, run `npm run backup:r2` (or `npm run backup:db`) and verify integrity with `npm run backup:verify-restore`.
+4. **Verify Backup Integrity**: Confirm `integrity=ok`, `fkViolations=0`, and expected row counts (`users`, `bookings`, `payments`) before deploying.
 
 #### Restore & Rollback Expectations
 - **Code-Only Rollback (Additive / Backwards-Compatible Migrations)**: If a release degrades application behavior without incompatible schema mutations, redeploy the previous known-good Railway deployment and verify `GET /api/health`.

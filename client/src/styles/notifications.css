@@ -33,7 +33,7 @@
 }
 
 .notification-bell-btn:focus-visible {
-  outline: 2px solid var(--brand-brass);
+  outline: 2px solid var(--brand-forest);
   outline-offset: 2px;
 }
 
@@ -215,7 +215,7 @@
 }
 
 .notification-item:focus-visible {
-  outline: 2px solid var(--brand-brass);
+  outline: 2px solid var(--brand-forest);
   outline-offset: -2px;
 }
 

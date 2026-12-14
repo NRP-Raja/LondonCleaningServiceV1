@@ -76,6 +76,24 @@ function buildUrl(path, params) {
   return `${fullPath}${fullPath.includes('?') ? '&' : '?'}${qs}`;
 }
 
+export const DEFAULT_TIMEOUT_MS = 20000;
+
+export class ApiError extends Error {
+  constructor(
+    message,
+    { status = 0, code = 'REQUEST_FAILED', details = null, retryAfterSeconds } = {}
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+    if (retryAfterSeconds !== undefined) {
+      this.retryAfterSeconds = retryAfterSeconds;
+    }
+  }
+}
+
 async function parseErrorResponse(res) {
   let payload = null;
   try {
@@ -88,18 +106,56 @@ async function parseErrorResponse(res) {
     payload?.error?.message ||
     payload?.message ||
     `Request failed (${res.status})`;
-  const err = new Error(message);
-  err.status = res.status;
-  err.code = payload?.error?.code || 'REQUEST_FAILED';
-  err.details = payload?.error?.details ?? null;
   const retryAfterHeader = res.headers.get('Retry-After');
+  let retryAfterSeconds;
   if (retryAfterHeader) {
     const parsedRetry = Number.parseInt(retryAfterHeader, 10);
     if (Number.isFinite(parsedRetry)) {
-      err.retryAfterSeconds = parsedRetry;
+      retryAfterSeconds = parsedRetry;
     }
   }
-  return err;
+  return new ApiError(message, {
+    status: res.status,
+    code: payload?.error?.code || 'REQUEST_FAILED',
+    details: payload?.error?.details ?? null,
+    retryAfterSeconds
+  });
+}
+
+function createRequestAbortControl(timeoutMs, callerSignal) {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timeoutId;
+  let onCallerAbort;
+
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason);
+    } else {
+      onCallerAbort = () => controller.abort(callerSignal.reason);
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
+
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+      }
+      if (callerSignal && onCallerAbort) {
+        callerSignal.removeEventListener('abort', onCallerAbort);
+      }
+    }
+  };
 }
 
 export function createIdempotencyKey() {
@@ -121,7 +177,14 @@ export function createIdempotencyKey() {
 }
 
 async function request(path, options = {}) {
-  const { body, headers, params, ...rest } = options;
+  const {
+    body,
+    headers,
+    params,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    signal: callerSignal,
+    ...rest
+  } = options;
   const safeHeaders = headers && typeof headers === 'object' ? headers : {};
   const url = buildUrl(path, params);
 
@@ -132,17 +195,33 @@ async function request(path, options = {}) {
     ? { ...safeHeaders, ...CSRF_HEADERS }
     : { 'Content-Type': 'application/json', ...safeHeaders, ...CSRF_HEADERS };
 
-  const res = await fetch(url, {
-    credentials: 'include',
-    headers: finalHeaders,
-    body:
-      body === undefined
-        ? undefined
-        : isFormData
-          ? body
-          : JSON.stringify(body),
-    ...rest
-  });
+  const abortControl = createRequestAbortControl(timeoutMs, callerSignal);
+
+  let res;
+  try {
+    res = await fetch(url, {
+      credentials: 'include',
+      headers: finalHeaders,
+      body:
+        body === undefined
+          ? undefined
+          : isFormData
+            ? body
+            : JSON.stringify(body),
+      signal: abortControl.signal,
+      ...rest
+    });
+  } catch (err) {
+    if (abortControl.didTimeout()) {
+      throw new ApiError('Request timed out. Please try again.', {
+        status: 408,
+        code: 'REQUEST_TIMEOUT'
+      });
+    }
+    throw err;
+  } finally {
+    abortControl.cleanup();
+  }
 
   if (!res.ok) {
     const err = await parseErrorResponse(res);
@@ -171,15 +250,31 @@ export const api = {
     request(path, { ...(options || {}), method: 'PUT', body }),
   delete: (path, options) =>
     request(path, { ...(options || {}), method: 'DELETE' }),
-  upload: (path, formData, method = 'POST') =>
-    request(path, { method, body: formData }),
-  async download(path, fallbackFilename = 'export.xlsx', params) {
+  upload: (path, formData, method = 'POST', options) =>
+    request(path, { ...(options || {}), method, body: formData }),
+  async download(path, fallbackFilename = 'export.xlsx', params, options = {}) {
+    const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: callerSignal } = options || {};
     const url = buildUrl(path, params);
-    const res = await fetch(url, {
-      method: 'GET',
-      credentials: 'include',
-      headers: { ...CSRF_HEADERS }
-    });
+    const abortControl = createRequestAbortControl(timeoutMs, callerSignal);
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'GET',
+        credentials: 'include',
+        headers: { ...CSRF_HEADERS },
+        signal: abortControl.signal
+      });
+    } catch (err) {
+      if (abortControl.didTimeout()) {
+        throw new ApiError('Request timed out. Please try again.', {
+          status: 408,
+          code: 'REQUEST_TIMEOUT'
+        });
+      }
+      throw err;
+    } finally {
+      abortControl.cleanup();
+    }
     if (!res.ok) {
       const err = await parseErrorResponse(res);
       if (res.status === 401) {

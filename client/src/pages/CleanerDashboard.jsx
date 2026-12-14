@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Calendar,
@@ -30,17 +30,10 @@ import {
   resolveAssetUrl
 } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
+import { useModalA11y } from '../hooks/useModalA11y.js';
+import { formatDuration, WEEKLY_DAYS } from '../utils/formatters.js';
 import StatusBadge from '../components/StatusBadge.jsx';
 import '../styles/cleaner.css';
-
-const WORK_DAYS = [
-  { day: 1, label: 'Monday' },
-  { day: 2, label: 'Tuesday' },
-  { day: 3, label: 'Wednesday' },
-  { day: 4, label: 'Thursday' },
-  { day: 5, label: 'Friday' },
-  { day: 6, label: 'Saturday' }
-];
 
 const JOB_STEPS = [
   { key: 'assigned', label: 'Assigned' },
@@ -51,16 +44,6 @@ const JOB_STEPS = [
 
 function canSubmitCompletionReport(job) {
   return Boolean(job && ['in_progress', 'completed'].includes(job.status));
-}
-
-function formatDuration(mins) {
-  const total = Number(mins || 0);
-  if (!total) return '—';
-  const hrs = Math.floor(total / 60);
-  const rem = total % 60;
-  if (hrs === 0) return `${rem} mins`;
-  if (rem === 0) return `${hrs}h`;
-  return `${hrs}h ${rem}m`;
 }
 
 function getStepIndex(status) {
@@ -74,7 +57,7 @@ function buildWeeklyDraft(slots = []) {
   const map = {};
   const weeklySlots = slots.filter((s) => s.specific_date === null);
 
-  for (const { day } of WORK_DAYS) {
+  for (const { day } of WEEKLY_DAYS) {
     const found = weeklySlots.find((s) => Number(s.day_of_week) === day);
     map[day] = {
       day_of_week: day,
@@ -122,6 +105,10 @@ export default function CleanerDashboard() {
 
   // Photo lightbox state
   const [lightboxPhoto, setLightboxPhoto] = useState(null);
+
+  const fileInputRef = useRef(null);
+  const reportModalRef = useRef(null);
+  const lightboxModalRef = useRef(null);
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   const todayStr = useMemo(() => getLondonTodayIso(new Date(nowMs)), [nowMs]);
@@ -223,12 +210,6 @@ export default function CleanerDashboard() {
     return slots.filter((s) => Boolean(s.specific_date));
   }, [slots]);
 
-  const sundaySlot = useMemo(() => {
-    return slots.find(
-      (s) => s.specific_date === null && Number(s.day_of_week) === 0
-    );
-  }, [slots]);
-
   const displayedProfile = profile || {
     full_name: user?.full_name || 'Cleaning Specialist',
     employee_code: user?.cleaner_profile?.employee_code || 'TMC-CLN',
@@ -308,6 +289,17 @@ export default function CleanerDashboard() {
     }
   }
 
+  function clearPhotoSelection() {
+    setPhotoFile(null);
+    setPhotoPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return '';
+    });
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  }
+
   function openReportModal(job, preferredType = null) {
     const completionAllowed = canSubmitCompletionReport(job);
     const defaultType =
@@ -320,33 +312,28 @@ export default function CleanerDashboard() {
     setReportSeverity(defaultType === 'issue' ? 'medium' : 'low');
     setReportTitle('');
     setReportNotes('');
-    setPhotoFile(null);
-    setPhotoPreviewUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return '';
-    });
+    clearPhotoSelection();
     setReportError('');
   }
 
-  function closeReportModal() {
+  const closeReportModal = useCallback(() => {
     setReportModalJob(null);
-    setPhotoFile(null);
-    setPhotoPreviewUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return '';
-    });
+    clearPhotoSelection();
     setReportError('');
-  }
+  }, []);
+
+  const closeLightboxModal = useCallback(() => {
+    setLightboxPhoto(null);
+  }, []);
+
+  useModalA11y(Boolean(reportModalJob), closeReportModal, reportModalRef);
+  useModalA11y(Boolean(lightboxPhoto), closeLightboxModal, lightboxModalRef);
 
   function handlePhotoSelect(e) {
     const file = e.target.files?.[0];
     setReportError('');
     if (!file) {
-      setPhotoFile(null);
-      setPhotoPreviewUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return '';
-      });
+      clearPhotoSelection();
       return;
     }
 
@@ -448,23 +435,13 @@ export default function CleanerDashboard() {
     setBanner(null);
 
     try {
-      const weeklySlots = WORK_DAYS.map(({ day }) => ({
+      const weeklySlots = WEEKLY_DAYS.map(({ day }) => ({
         day_of_week: day,
         start_time: weeklyDraft[day].start_time,
         end_time: weeklyDraft[day].end_time,
         is_available: Boolean(weeklyDraft[day].is_available),
         notes: weeklyDraft[day].notes?.trim() || null
       }));
-
-      if (sundaySlot) {
-        weeklySlots.unshift({
-          day_of_week: 0,
-          start_time: sundaySlot.start_time,
-          end_time: sundaySlot.end_time,
-          is_available: Boolean(sundaySlot.is_available),
-          notes: sundaySlot.notes || null
-        });
-      }
 
       const data = await api.put('/api/cleaner/availability', { weeklySlots });
       const updatedSlots = Array.isArray(data?.slots) ? data.slots : [];
@@ -1198,7 +1175,7 @@ export default function CleanerDashboard() {
             <div className="card">
               <div className="card-header">
                 <div>
-                  <h3>Weekly Working Hours (Monday – Saturday)</h3>
+                  <h3>Weekly Working Hours (Monday – Sunday)</h3>
                   <p className="text-sage" style={{ fontSize: '0.84rem' }}>
                     Toggle the days you are available for London dispatches.
                   </p>
@@ -1208,7 +1185,7 @@ export default function CleanerDashboard() {
               <form onSubmit={handleSaveWeeklySchedule}>
                 <div className="card-body stack-md">
                   <div className="cleaner-weekly-list">
-                    {WORK_DAYS.map(({ day, label }) => {
+                    {WEEKLY_DAYS.map(({ day, label }) => {
                       const entry = weeklyDraft[day] || {
                         day_of_week: day,
                         is_available: false,
@@ -1481,7 +1458,7 @@ export default function CleanerDashboard() {
           aria-modal="true"
           aria-labelledby="report-modal-title"
         >
-          <div className="modal-panel">
+          <div ref={reportModalRef} tabIndex={-1} className="modal-panel">
             <div className="modal-header">
               <div>
                 <span
@@ -1506,7 +1483,7 @@ export default function CleanerDashboard() {
                 aria-label="Close report modal"
                 onClick={closeReportModal}
               >
-                <X size={18} />
+                <X size={18} aria-hidden="true" />
               </button>
             </div>
 
@@ -1643,6 +1620,7 @@ export default function CleanerDashboard() {
 
                       <input
                         id="report-photo-input"
+                        ref={fileInputRef}
                         type="file"
                         className="cleaner-file-input"
                         accept="image/png,image/jpeg,image/webp"
@@ -1662,13 +1640,7 @@ export default function CleanerDashboard() {
                           id="clear-report-photo-btn"
                           type="button"
                           className="btn btn-secondary btn-sm"
-                          onClick={() => {
-                            setPhotoFile(null);
-                            setPhotoPreviewUrl((prev) => {
-                              if (prev) URL.revokeObjectURL(prev);
-                              return '';
-                            });
-                          }}
+                          onClick={clearPhotoSelection}
                         >
                           <Trash2 size={14} aria-hidden="true" />
                           <span>Remove photo</span>
@@ -1713,9 +1685,11 @@ export default function CleanerDashboard() {
           role="dialog"
           aria-modal="true"
           aria-label={lightboxPhoto.title}
-          onClick={() => setLightboxPhoto(null)}
+          onClick={closeLightboxModal}
         >
           <div
+            ref={lightboxModalRef}
+            tabIndex={-1}
             className="modal-panel"
             onClick={(e) => e.stopPropagation()}
           >
@@ -1725,9 +1699,9 @@ export default function CleanerDashboard() {
                 type="button"
                 className="btn btn-ghost btn-sm"
                 aria-label="Close photo preview"
-                onClick={() => setLightboxPhoto(null)}
+                onClick={closeLightboxModal}
               >
-                <X size={18} />
+                <X size={18} aria-hidden="true" />
               </button>
             </div>
             <div className="modal-body">

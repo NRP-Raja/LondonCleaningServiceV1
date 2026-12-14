@@ -100,7 +100,7 @@ export default function NotificationBell() {
     [user]
   );
 
-  // Initial load + 15s polling while authenticated
+  // Initial load + visibility-aware 15s polling while authenticated
   useEffect(() => {
     if (!user) {
       setOpen(false);
@@ -111,16 +111,45 @@ export default function NotificationBell() {
     }
 
     let active = true;
-    fetchNotifications({ silent: false });
-    const timer = setInterval(() => {
-      if (active && userRef.current) {
-        fetchNotifications({ silent: true });
+    let timer = null;
+
+    function stopPolling() {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
       }
-    }, POLL_INTERVAL_MS);
+    }
+
+    function startPolling() {
+      stopPolling();
+      if (!active || !userRef.current || document.hidden) return;
+      timer = setInterval(() => {
+        if (active && userRef.current && !document.hidden) {
+          fetchNotifications({ silent: true });
+        }
+      }, POLL_INTERVAL_MS);
+    }
+
+    function handleVisibilityChange() {
+      if (!active || !userRef.current) return;
+      if (document.hidden) {
+        stopPolling();
+      } else {
+        fetchNotifications({ silent: true });
+        startPolling();
+      }
+    }
+
+    fetchNotifications({ silent: false });
+    if (!document.hidden) {
+      startPolling();
+    }
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       active = false;
-      clearInterval(timer);
+      stopPolling();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [user, fetchNotifications]);
 
