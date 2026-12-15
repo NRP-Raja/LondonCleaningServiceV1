@@ -67,8 +67,7 @@ function resolveEmailRuntimeConfig() {
     hasValidApiKey,
     from: String(process.env.EMAIL_FROM ?? env.emailFrom ?? '').trim() ||
       'Thames & Mayfair Cleaning <no-reply@example.com>',
-    replyTo: String(process.env.EMAIL_REPLY_TO ?? env.emailReplyTo ?? '').trim() ||
-      'support@example.com'
+    replyTo: String(process.env.EMAIL_REPLY_TO ?? env.emailReplyTo ?? '').trim()
   };
 }
 
@@ -95,7 +94,10 @@ function captureForTestIfEnabled(record) {
   }
 }
 
-function logNonSensitiveEmailSummary(prefix, { to, type, subject, bookingId, status, error }) {
+function logNonSensitiveEmailSummary(
+  prefix,
+  { to, type, subject, bookingId, status, providerMessageId = null, from = null, error }
+) {
   try {
     const payload = {
       timestamp: new Date().toISOString(),
@@ -105,6 +107,12 @@ function logNonSensitiveEmailSummary(prefix, { to, type, subject, bookingId, sta
       bookingId: bookingId ?? null,
       status
     };
+    if (from) {
+      payload.from = from;
+    }
+    if (providerMessageId) {
+      payload.providerMessageId = providerMessageId;
+    }
     if (error) {
       payload.error = error;
     }
@@ -303,6 +311,16 @@ export async function sendTransactionalEmail({
           providerMessageId: data?.id ?? null
         });
 
+        logNonSensitiveEmailSummary('[EMAIL-SENT]', {
+          to: recipient,
+          type: cleanType,
+          subject: cleanSubject,
+          bookingId,
+          status: 'sent',
+          providerMessageId: data?.id ?? null,
+          from: sender
+        });
+
         return {
           ok: true,
           provider: 'resend',
@@ -320,12 +338,36 @@ export async function sendTransactionalEmail({
         errorBody = '';
       }
       lastErrorMessage = `Resend HTTP ${response.status}${errorBody ? `: ${errorBody.slice(0, 300)}` : ''}`;
+      console.error(
+        `[RESEND-ERROR] ${JSON.stringify({
+          timestamp: new Date().toISOString(),
+          status: response.status,
+          attempt,
+          totalAttempts,
+          from: sender,
+          recipientEmail: maskEmailForLogs(recipient),
+          type: cleanType,
+          error: lastErrorMessage
+        })}`
+      );
 
       if (!isRetryableStatus(response.status) || attempt >= totalAttempts) {
         break;
       }
     } catch (err) {
       lastErrorMessage = err?.message || 'Resend network request failed';
+      console.error(
+        `[RESEND-ERROR] ${JSON.stringify({
+          timestamp: new Date().toISOString(),
+          status: 'network_error',
+          attempt,
+          totalAttempts,
+          from: sender,
+          recipientEmail: maskEmailForLogs(recipient),
+          type: cleanType,
+          error: lastErrorMessage
+        })}`
+      );
       if (attempt >= totalAttempts) {
         break;
       }
@@ -368,31 +410,25 @@ export async function sendTransactionalEmail({
 export async function sendPasswordResetEmail({
   to,
   fullName = null,
-  resetToken,
-  resetUrl = null,
-  expiresMinutes = 15
+  otp = null,
+  resetToken = null,
+  expiresMinutes = 10
 }) {
   const cleanName = fullName ? String(fullName).trim() : 'Valued Client';
-  const baseClientUrl = String(process.env.CLIENT_URL || env.clientUrl || 'http://localhost:5173')
-    .split(',')[0]
-    .trim()
-    .replace(/\/+$/, '');
-  const resolvedUrl =
-    resetUrl ||
-    `${baseClientUrl}/login?mode=reset&token=${encodeURIComponent(String(resetToken || ''))}`;
+  const code = String(otp ?? resetToken ?? '').trim();
 
-  const subject = 'Reset your Thames & Mayfair Cleaning password';
+  const subject = 'Your Thames & Mayfair Cleaning password reset code';
   const text =
     `Hello ${cleanName},\n\n` +
     `We received a request to reset your Thames & Mayfair Cleaning password.\n` +
-    `Use the link below within ${expiresMinutes} minutes:\n${resolvedUrl}\n\n` +
-    `If you need to paste your reset token manually: ${resetToken}\n\n` +
+    `Your 6-digit password reset code is: ${code}\n` +
+    `This code expires in ${expiresMinutes} minutes.\n\n` +
     `If you did not request this change, you can safely ignore this email.`;
   const html =
     `<p>Hello ${escapeHtml(cleanName)},</p>` +
     `<p>We received a request to reset your Thames &amp; Mayfair Cleaning password.</p>` +
-    `<p><a href="${escapeHtml(resolvedUrl)}">Reset Password</a> (valid for ${Number(expiresMinutes)} minutes)</p>` +
-    `<p>Reset token: <code>${escapeHtml(resetToken)}</code></p>` +
+    `<p>Your 6-digit password reset code is: <strong style="font-size:1.25rem;letter-spacing:0.15em;">${escapeHtml(code)}</strong></p>` +
+    `<p>This code expires in ${Number(expiresMinutes)} minutes.</p>` +
     `<p>If you did not request this change, you can safely ignore this email.</p>`;
 
   return sendTransactionalEmail({
@@ -408,18 +444,18 @@ export async function sendVerificationOtpEmail({
   to,
   fullName = null,
   otp,
-  expiresMinutes = 15
+  expiresMinutes = 10
 }) {
   const cleanName = fullName ? String(fullName).trim() : 'Valued Client';
   const subject = 'Verify your Thames & Mayfair Cleaning email';
   const text =
     `Hello ${cleanName},\n\n` +
-    `Your email verification code is: ${otp}\n` +
+    `Your 6-digit email verification code is: ${otp}\n` +
     `This code expires in ${expiresMinutes} minutes.\n\n` +
     `If you did not request this verification code, please ignore this email.`;
   const html =
     `<p>Hello ${escapeHtml(cleanName)},</p>` +
-    `<p>Your email verification code is: <strong>${escapeHtml(otp)}</strong></p>` +
+    `<p>Your 6-digit email verification code is: <strong style="font-size:1.25rem;letter-spacing:0.15em;">${escapeHtml(otp)}</strong></p>` +
     `<p>This code expires in ${Number(expiresMinutes)} minutes.</p>` +
     `<p>If you did not request this verification code, please ignore this email.</p>`;
 

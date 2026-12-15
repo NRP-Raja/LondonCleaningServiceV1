@@ -9,6 +9,8 @@ const CSRF_HEADERS = Object.freeze({
 const AUTH_401_IGNORED_PATHS = new Set([
   '/api/auth/login',
   '/api/auth/register',
+  '/api/auth/verify-email',
+  '/api/auth/verify-email/resend',
   '/api/auth/session'
 ]);
 
@@ -303,8 +305,16 @@ export function forgotPassword(email) {
   return api.post('/api/auth/forgot-password', { email });
 }
 
-export function resetPassword({ token, password }) {
-  return api.post('/api/auth/reset-password', { token, password });
+export function resetPassword({ email, otp, new_password }) {
+  return api.post('/api/auth/reset-password', { email, otp, new_password });
+}
+
+export function verifyEmailOtp({ email, otp }) {
+  return api.post('/api/auth/verify-email', { email, otp });
+}
+
+export function resendEmailVerificationOtp(email) {
+  return api.post('/api/auth/verify-email/resend', { email });
 }
 
 export function changePassword({ currentPassword, newPassword }) {

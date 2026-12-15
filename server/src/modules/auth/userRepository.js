@@ -35,13 +35,19 @@ export function createUser({
   phone = null,
   defaultAddress = null,
   defaultPostcode = null,
+  emailVerifiedAt = null,
+  isVerified = false,
   isActive = 1
 }) {
   const normalizedEmail = String(email).trim().toLowerCase();
+  const resolvedVerifiedAt =
+    emailVerifiedAt ?? (isVerified ? new Date().toISOString() : null);
+  const resolvedIsVerified = isVerified || Boolean(resolvedVerifiedAt) ? 1 : 0;
+
   const res = execute(
     `INSERT INTO users (
-      email, password_hash, role, full_name, phone, default_address, default_postcode, is_active
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      email, password_hash, role, full_name, phone, default_address, default_postcode, email_verified_at, is_verified, is_active
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       normalizedEmail,
       passwordHash,
@@ -50,6 +56,8 @@ export function createUser({
       phone,
       defaultAddress,
       defaultPostcode,
+      resolvedVerifiedAt,
+      resolvedIsVerified,
       isActive ? 1 : 0
     ]
   );
@@ -64,7 +72,8 @@ export function updateUser(id, fields = {}) {
     'default_postcode',
     'is_active',
     'password_hash',
-    'email_verified_at'
+    'email_verified_at',
+    'is_verified'
   ];
   const sets = [];
   const params = [];
@@ -72,7 +81,13 @@ export function updateUser(id, fields = {}) {
   for (const key of allowed) {
     if (fields[key] !== undefined) {
       sets.push(`${key} = ?`);
-      params.push(key === 'is_active' ? (fields[key] ? 1 : 0) : fields[key]);
+      params.push(
+        key === 'is_active' || key === 'is_verified'
+          ? fields[key]
+            ? 1
+            : 0
+          : fields[key]
+      );
     }
   }
 
@@ -110,6 +125,7 @@ export function markEmailVerified(
   execute(
     `UPDATE users
      SET email_verified_at = COALESCE(email_verified_at, ?),
+         is_verified = 1,
          updated_at = datetime('now')
      WHERE id = ?`,
     [verifiedAt, userId]

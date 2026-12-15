@@ -89,6 +89,8 @@ export async function createCustomer({ actorUser, body = {} }) {
       phone: phone ? String(phone).trim() : null,
       defaultAddress: defaultAddress ? String(defaultAddress).trim() : null,
       defaultPostcode: normalizedPostcode,
+      emailVerifiedAt: new Date().toISOString(),
+      isVerified: true,
       isActive: body.is_active !== undefined ? Boolean(body.is_active) : true
     });
 

@@ -611,24 +611,32 @@ describe('Phase 2 Security Hardening (SEC-1, SEC-2, SEC-4, SEC-6, SEC-7, SEC-8, 
       expect(preLookup.status).toBe(200);
       expect(preLookup.body.booking.is_guest).toBe(true);
 
-      // Charlotte registers and claims her guest booking
+      // Charlotte registers, verifies email OTP, and claims her guest booking
       const regRes = await request(app).post('/api/auth/register').send({
         email: guestEmail,
         password: 'CharlotteStrong2026!',
         full_name: 'Charlotte Hughes'
       });
       expect(regRes.status).toBe(201);
+      const verifyOtpEmail = getCapturedTestEmails()
+        .filter((e) => e.type === 'email_verify' && e.to === guestEmail)
+        .pop();
+      expect(verifyOtpEmail).toBeTruthy();
+      const verifyRes = await request(app)
+        .post('/api/auth/verify-email')
+        .send({ email: guestEmail, otp: verifyOtpEmail.text.match(/\b(\d{6})\b/)[1] });
+      expect(verifyRes.status).toBe(200);
 
       const claimOtp = await requestGuestClaimOtpCode(
         app,
-        regRes.body.token,
+        verifyRes.body.token,
         refCode,
         guestEmail
       );
 
       const claimRes = await request(app)
         .post('/api/auth/claim-guest')
-        .set('Authorization', `Bearer ${regRes.body.token}`)
+        .set('Authorization', `Bearer ${verifyRes.body.token}`)
         .send({ referenceCode: refCode, email: guestEmail, otp: claimOtp });
       expect(claimRes.status).toBe(200);
       expect(claimRes.body.claimedCount).toBe(1);
@@ -1333,24 +1341,35 @@ describe('Phase 2 Security Hardening (SEC-1, SEC-2, SEC-4, SEC-6, SEC-7, SEC-8, 
       const custResetPass = 'ManagerResetCustomer2026!';
       const cleanerResetPass = 'ManagerResetCleaner2026!';
 
-      // 1. auth.register
+      // 1. auth.register + auth.email_verified
       const regRes = await request(app).post('/api/auth/register').send({
         email: 'charlotte.hughes@example.co.uk',
         password: registerPassword,
         full_name: 'Charlotte Hughes'
       });
       expect(regRes.status).toBe(201);
+      const regVerifyEmail = getCapturedTestEmails()
+        .filter((e) => e.type === 'email_verify' && e.to === 'charlotte.hughes@example.co.uk')
+        .pop();
+      expect(regVerifyEmail).toBeTruthy();
+      const regVerifyRes = await request(app)
+        .post('/api/auth/verify-email')
+        .send({
+          email: 'charlotte.hughes@example.co.uk',
+          otp: regVerifyEmail.text.match(/\b(\d{6})\b/)[1]
+        });
+      expect(regVerifyRes.status).toBe(200);
 
       // 2. auth.claim_guest (with enforced 2-step guest_claim_otp)
       const auditClaimOtp = await requestGuestClaimOtpCode(
         app,
-        regRes.body.token,
+        regVerifyRes.body.token,
         'TMC-2026-1008',
         'charlotte.hughes@example.co.uk'
       );
       const claimRes = await request(app)
         .post('/api/auth/claim-guest')
-        .set('Authorization', `Bearer ${regRes.body.token}`)
+        .set('Authorization', `Bearer ${regVerifyRes.body.token}`)
         .send({
           referenceCode: 'TMC-2026-1008',
           email: 'charlotte.hughes@example.co.uk',

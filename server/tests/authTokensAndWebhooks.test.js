@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import bcrypt from 'bcryptjs';
 import Stripe from 'stripe';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,7 +13,7 @@ import { closeDb, execute, initDb, queryAll, queryGet } from '../src/config/db.j
 import { validatePaymentConfig } from '../src/config/env.js';
 import { runSeed } from '../src/db/seed.js';
 import { createApp } from '../src/app.js';
-import { COOKIE_NAME } from '../src/middleware/auth.js';
+import { COOKIE_NAME, signToken } from '../src/middleware/auth.js';
 import * as userModel from '../src/models/userModel.js';
 import * as bookingModel from '../src/models/bookingModel.js';
 import * as paymentModel from '../src/models/paymentModel.js';
@@ -203,7 +204,7 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
       expect(inactiveRes.body).toEqual(unknownRes.body);
       expect(getCapturedTestEmails()).toHaveLength(0);
 
-      // Active account receives password_reset email with 64-hex token; DB stores hash only
+      // Active account receives password_reset email with 6-digit OTP (100000-999999); DB stores hash only
       const activeRes = await request(app)
         .post('/api/auth/forgot-password')
         .send({ email: 'oliver.bennett@example.co.uk' });
@@ -214,16 +215,18 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
         (e) => e.type === 'password_reset'
       );
       expect(firstEmails).toHaveLength(1);
-      const firstToken = extractResetToken(firstEmails[0]);
-      expect(firstToken).toMatch(/^[a-f0-9]{64}$/);
+      expect(firstEmails[0].text).not.toContain('mode=reset&token=');
+      const firstOtp = extractSixDigitOtp(firstEmails[0]);
+      expect(Number(firstOtp)).toBeGreaterThanOrEqual(100_000);
+      expect(Number(firstOtp)).toBeLessThanOrEqual(999_999);
 
       const tokenRow = queryGet(
         "SELECT * FROM auth_tokens WHERE purpose = 'password_reset' AND lower(email) = ?",
         ['oliver.bennett@example.co.uk']
       );
       expect(tokenRow).toBeTruthy();
-      expect(tokenRow.token_hash).toBe(authTokenModel.hashToken(firstToken));
-      expect(tokenRow.token_hash).not.toBe(firstToken);
+      expect(tokenRow.token_hash).toBe(authTokenModel.hashToken(firstOtp));
+      expect(tokenRow.token_hash).not.toBe(firstOtp);
 
       // Second request within 60s returns uniform 200 and silently skips email
       vi.advanceTimersByTime(30_000);
@@ -236,7 +239,7 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
         getCapturedTestEmails().filter((e) => e.type === 'password_reset')
       ).toHaveLength(1);
 
-      // After 60s cooldown, a new reset email is sent and old token is invalidated
+      // After 60s cooldown, a new reset email is sent and old OTP is invalidated
       vi.advanceTimersByTime(31_000);
       const afterCooldownRes = await request(app)
         .post('/api/auth/forgot-password')
@@ -246,54 +249,67 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
         (e) => e.type === 'password_reset'
       );
       expect(secondEmails).toHaveLength(2);
-      const secondToken = extractResetToken(secondEmails[1]);
-      expect(secondToken).not.toBe(firstToken);
+      const secondOtp = extractSixDigitOtp(secondEmails[1]);
+      expect(secondOtp).toMatch(/^\d{6}$/);
     });
 
-    it('reset-password rejects invalid, expired, weak, and reused tokens; valid reset updates password and revokes prior JWTs', async () => {
+    it('reset-password rejects invalid, expired (>10m), weak, and reused 6-digit OTPs; valid reset updates password and revokes prior JWTs', async () => {
       vi.useFakeTimers({ toFake: ['Date'] });
       vi.setSystemTime(new Date('2026-06-15T10:00:00.000Z'));
 
       const priorLogin = await loginAs(app, 'oliver.bennett@example.co.uk');
       const priorJwt = priorLogin.token;
 
-      // Request reset token
+      // Request reset 6-digit OTP
       const reqRes = await request(app)
         .post('/api/auth/forgot-password')
         .send({ email: 'oliver.bennett@example.co.uk' });
       expect(reqRes.status).toBe(200);
-      const resetToken = extractResetToken(
+      const resetOtp = extractSixDigitOtp(
         getCapturedTestEmails().find((e) => e.type === 'password_reset')
       );
 
-      // Rejects invalid token
-      const invalidTokenRes = await request(app)
-        .post('/api/auth/reset-password')
-        .send({ token: '0'.repeat(64), password: 'NewStrongPassword2026!' });
-      expect(invalidTokenRes.status).toBe(400);
-      expect(invalidTokenRes.body.error.code).toBe('INVALID_OR_EXPIRED_TOKEN');
-
-      // Rejects weak password
+      // Rejects weak password before consuming OTP attempts
       const weakPassRes = await request(app)
         .post('/api/auth/reset-password')
-        .send({ token: resetToken, password: 'short' });
+        .send({
+          email: 'oliver.bennett@example.co.uk',
+          otp: resetOtp,
+          new_password: 'short'
+        });
       expect(weakPassRes.status).toBe(400);
       expect(weakPassRes.body.error.code).toBe('WEAK_PASSWORD');
 
-      // Rejects expired token (> 15 minutes)
-      vi.advanceTimersByTime(16 * 60 * 1000);
+      // Rejects invalid OTP
+      const wrongOtp = resetOtp === '100000' ? '999999' : '100000';
+      const invalidOtpRes = await request(app)
+        .post('/api/auth/reset-password')
+        .send({
+          email: 'oliver.bennett@example.co.uk',
+          otp: wrongOtp,
+          new_password: 'NewStrongPassword2026!'
+        });
+      expect(invalidOtpRes.status).toBe(400);
+      expect(invalidOtpRes.body.error.code).toBe('INVALID_OR_EXPIRED_OTP');
+
+      // Rejects expired OTP (> 10 minutes)
+      vi.advanceTimersByTime(11 * 60 * 1000);
       const expiredRes = await request(app)
         .post('/api/auth/reset-password')
-        .send({ token: resetToken, password: 'NewStrongPassword2026!' });
+        .send({
+          email: 'oliver.bennett@example.co.uk',
+          otp: resetOtp,
+          new_password: 'NewStrongPassword2026!'
+        });
       expect(expiredRes.status).toBe(400);
-      expect(expiredRes.body.error.code).toBe('INVALID_OR_EXPIRED_TOKEN');
+      expect(expiredRes.body.error.code).toBe('INVALID_OR_EXPIRED_OTP');
 
-      // Request a fresh token and perform valid reset
+      // Request a fresh 6-digit OTP and perform valid reset
       const reqRes2 = await request(app)
         .post('/api/auth/forgot-password')
         .send({ email: 'oliver.bennett@example.co.uk' });
       expect(reqRes2.status).toBe(200);
-      const freshToken = extractResetToken(
+      const freshOtp = extractSixDigitOtp(
         getCapturedTestEmails()
           .filter((e) => e.type === 'password_reset')
           .pop()
@@ -302,7 +318,11 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
       const newPassword = 'OliverResetStrong2026!';
       const validResetRes = await request(app)
         .post('/api/auth/reset-password')
-        .send({ token: freshToken, password: newPassword });
+        .send({
+          email: 'oliver.bennett@example.co.uk',
+          otp: freshOtp,
+          new_password: newPassword
+        });
       expect(validResetRes.status).toBe(200);
       expect(validResetRes.body.ok).toBe(true);
 
@@ -312,12 +332,16 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
         .set('Authorization', `Bearer ${priorJwt}`);
       expect(staleJwtRes.status).toBe(401);
 
-      // Reusing the same reset token fails with 400
+      // Reusing the same reset OTP fails with 400
       const reuseRes = await request(app)
         .post('/api/auth/reset-password')
-        .send({ token: freshToken, password: 'AnotherStrongPassword2026!' });
+        .send({
+          email: 'oliver.bennett@example.co.uk',
+          otp: freshOtp,
+          new_password: 'AnotherStrongPassword2026!'
+        });
       expect(reuseRes.status).toBe(400);
-      expect(reuseRes.body.error.code).toBe('INVALID_OR_EXPIRED_TOKEN');
+      expect(reuseRes.body.error.code).toBe('INVALID_OR_EXPIRED_OTP');
 
       // Old password fails login, new password succeeds
       const oldPassLogin = await request(app)
@@ -420,19 +444,22 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
       }
     });
 
-    it('verify-email/request + confirm enforces 60s cooldown, burns OTP after 5 wrong attempts, rejects expired/reused OTP, and sets users.email_verified_at', async () => {
+    it('verify-email/request + confirm enforces 60s cooldown, burns OTP after 5 wrong attempts, rejects expired/reused OTP, and sets users.email_verified_at & is_verified', async () => {
       vi.useFakeTimers({ toFake: ['Date'] });
       vi.setSystemTime(new Date('2026-06-15T12:00:00.000Z'));
 
       const email = 'verify.customer@example.co.uk';
-      const regRes = await request(app).post('/api/auth/register').send({
+      const unverifiedUser = userModel.createUser({
         email,
-        password: 'VerifyStrongPass2026!',
-        full_name: 'Verify Customer'
+        passwordHash: bcrypt.hashSync('VerifyStrongPass2026!', 10),
+        role: 'customer',
+        fullName: 'Verify Customer',
+        emailVerifiedAt: null,
+        isVerified: false
       });
-      expect(regRes.status).toBe(201);
-      expect(regRes.body.user.email_verified_at).toBeNull();
-      const token = regRes.body.token;
+      expect(unverifiedUser.email_verified_at).toBeNull();
+      expect(unverifiedUser.is_verified).toBe(0);
+      const token = signToken(unverifiedUser);
 
       // 1. Request OTP -> sends email_verify email
       const req1 = await request(app)
@@ -524,6 +551,7 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
 
       const dbUser = userModel.findByEmail(email);
       expect(dbUser.email_verified_at).toBeTruthy();
+      expect(dbUser.is_verified).toBe(1);
 
       // Reusing otp3 is rejected
       const reuseRes = await request(app)
@@ -576,7 +604,17 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
         full_name: 'Charlotte Hughes'
       });
       expect(regRes.status).toBe(201);
-      const token = regRes.body.token;
+      expect(regRes.body.requiresVerification).toBe(true);
+      const verifyOtp = extractSixDigitOtp(
+        getCapturedTestEmails()
+          .filter((e) => e.type === 'email_verify' && e.to === guestEmail)
+          .pop()
+      );
+      const verifyRes = await request(app)
+        .post('/api/auth/verify-email')
+        .send({ email: guestEmail, otp: verifyOtp });
+      expect(verifyRes.status).toBe(200);
+      const token = verifyRes.body.token;
 
       // Missing OTP -> 400 OTP_REQUIRED
       const missingOtpRes = await request(app)
@@ -671,6 +709,113 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
         .send({ reference_code: refCode, otp: otp3 });
       expect(reuseRes.status).toBe(400);
       expect(reuseRes.body.error.code).toBe('INVALID_OR_EXPIRED_OTP');
+    });
+
+    it('blocks disposable emails on signup, blocks unverified login (403), verifies via 6-digit OTP, then allows login and 6-digit OTP password reset', async () => {
+      // 1. Disposable / burner domains rejected on signup
+      for (const badDomain of [
+        'mailinator.com',
+        'tempmail.com',
+        'guerrillamail.com',
+        '10minutemail.com'
+      ]) {
+        const badReg = await request(app).post('/api/auth/register').send({
+          email: `burner@${badDomain}`,
+          password: 'ValidStrongPassword2026!',
+          full_name: 'Burner User'
+        });
+        expect(badReg.status).toBe(400);
+        expect(badReg.body.error.code).toBe('DISPOSABLE_EMAIL_NOT_ALLOWED');
+      }
+
+      // 2. Valid signup creates unverified user (is_verified = 0), sends 6-digit OTP, returns NO token/cookie
+      const userEmail = 'real.customer@example.co.uk';
+      const initialPassword = 'InitialStrongPassword2026!';
+      const regRes = await request(app).post('/api/auth/register').send({
+        email: userEmail,
+        password: initialPassword,
+        full_name: 'Real Customer'
+      });
+      expect(regRes.status).toBe(201);
+      expect(regRes.body.requiresVerification).toBe(true);
+      expect(regRes.body.token).toBeUndefined();
+      expect(regRes.headers['set-cookie']).toBeUndefined();
+      expect(regRes.body.user.is_verified).toBe(0);
+      expect(regRes.body.user.email_verified_at).toBeNull();
+
+      const signupOtp = extractSixDigitOtp(
+        getCapturedTestEmails()
+          .filter((e) => e.type === 'email_verify' && e.to === userEmail)
+          .pop()
+      );
+      expect(Number(signupOtp)).toBeGreaterThanOrEqual(100_000);
+      expect(Number(signupOtp)).toBeLessThanOrEqual(999_999);
+
+      // 3. Unverified user login blocked with 403 EMAIL_NOT_VERIFIED and sends a fresh 6-digit OTP
+      const blockedLoginRes = await request(app).post('/api/auth/login').send({
+        email: userEmail,
+        password: initialPassword
+      });
+      expect(blockedLoginRes.status).toBe(403);
+      expect(blockedLoginRes.body.error.code).toBe('EMAIL_NOT_VERIFIED');
+      expect(blockedLoginRes.body.error.details.detail).toBe('EMAIL_NOT_VERIFIED');
+      expect(blockedLoginRes.body.error.details.requiresVerification).toBe(true);
+      expect(blockedLoginRes.headers['set-cookie']).toBeUndefined();
+
+      const verifyEmailsAfterBlockedLogin = getCapturedTestEmails().filter(
+        (e) => e.type === 'email_verify' && e.to === userEmail
+      );
+      expect(verifyEmailsAfterBlockedLogin).toHaveLength(2);
+      const freshLoginOtp = extractSixDigitOtp(verifyEmailsAfterBlockedLogin[1]);
+
+      // 4. Verify email with the fresh 6-digit OTP -> marks is_verified = 1 and issues HTTP-only cookie + token
+      const verifyRes = await request(app)
+        .post('/api/auth/verify-email')
+        .send({ email: userEmail, otp: freshLoginOtp });
+      expect(verifyRes.status).toBe(200);
+      expect(verifyRes.body.ok).toBe(true);
+      expect(verifyRes.body.token).toBeTruthy();
+      expect(verifyRes.body.user.is_verified).toBe(1);
+      expect(verifyRes.body.user.email_verified_at).toBeTruthy();
+      extractAuthCookieValue(verifyRes.headers['set-cookie']);
+
+      // 5. Login now succeeds (200)
+      const verifiedLogin = await loginAs(app, userEmail, initialPassword);
+      expect(verifiedLogin.token).toBeTruthy();
+      extractAuthCookieValue(verifiedLogin.setCookie);
+
+      // 6. Forgot-password sends 6-digit OTP -> reset-password succeeds -> login with new password succeeds
+      const forgotRes = await request(app)
+        .post('/api/auth/forgot-password')
+        .send({ email: userEmail });
+      expect(forgotRes.status).toBe(200);
+
+      const resetEmail = getCapturedTestEmails()
+        .filter((e) => e.type === 'password_reset' && e.to === userEmail)
+        .pop();
+      expect(resetEmail).toBeTruthy();
+      expect(resetEmail.text).not.toContain('mode=reset&token=');
+      const resetOtp = extractSixDigitOtp(resetEmail);
+
+      const updatedPassword = 'UpdatedStrongPassword2026!';
+      const resetRes = await request(app)
+        .post('/api/auth/reset-password')
+        .send({
+          email: userEmail,
+          otp: resetOtp,
+          new_password: updatedPassword
+        });
+      expect(resetRes.status).toBe(200);
+      expect(resetRes.body.ok).toBe(true);
+
+      const oldLoginAfterReset = await request(app).post('/api/auth/login').send({
+        email: userEmail,
+        password: initialPassword
+      });
+      expect(oldLoginAfterReset.status).toBe(401);
+
+      const newLoginAfterReset = await loginAs(app, userEmail, updatedPassword);
+      expect(newLoginAfterReset.token).toBeTruthy();
     });
   });
 
@@ -1302,12 +1447,16 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
     it('emailService retries transient 5xx/429 responses via setEmailFetchImpl, persists email_deliveries, and never logs raw tokens/OTPs', async () => {
       process.env.EMAIL_PROVIDER = 'resend';
       process.env.RESEND_API_KEY = 're_test_valid_api_key_987654';
+      process.env.EMAIL_FROM = 'Thames & Mayfair <onboarding@resend.dev>';
 
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const observedFetchCalls = [];
 
       // 1. Retries 429 and 503 then succeeds on attempt 3
       let calls = 0;
-      setEmailFetchImpl(async () => {
+      setEmailFetchImpl(async (url, init) => {
+        observedFetchCalls.push({ url, init });
         calls += 1;
         if (calls === 1) {
           return new Response('rate limited', { status: 429 });
@@ -1331,6 +1480,13 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
       expect(okRes.status).toBe('sent');
       expect(okRes.attempts).toBe(3);
       expect(okRes.messageId).toBe('re_msg_12345');
+      expect(observedFetchCalls[0].url).toBe('https://api.resend.com/emails');
+      expect(observedFetchCalls[0].init.headers.Authorization).toBe(
+        'Bearer re_test_valid_api_key_987654'
+      );
+      expect(JSON.parse(observedFetchCalls[0].init.body).from).toBe(
+        'Thames & Mayfair <onboarding@resend.dev>'
+      );
 
       const sentRow = queryGet(
         "SELECT * FROM email_deliveries WHERE provider_message_id = 're_msg_12345'"
@@ -1339,7 +1495,7 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
       expect(sentRow.status).toBe('sent');
       expect(sentRow.attempts).toBe(3);
 
-      // 2. Exhausting retries persists status='failed'
+      // 2. Exhausting retries persists status='failed' and logs [RESEND-ERROR] to console.error
       setEmailFetchImpl(async () => new Response('down', { status: 500 }));
       const failRes = await sendTransactionalEmail({
         to: 'fail@example.co.uk',
@@ -1351,6 +1507,11 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
       expect(failRes.status).toBe('failed');
       expect(failRes.attempts).toBe(3);
 
+      const errorText = errorSpy.mock.calls.flat().join('\n');
+      expect(errorText).toContain('[RESEND-ERROR]');
+      expect(errorText).toContain('Resend HTTP 500: down');
+      expect(errorText).not.toContain('re_test_valid_api_key_987654');
+
       const failedRow = queryGet(
         "SELECT * FROM email_deliveries WHERE recipient_email = 'fail@example.co.uk'"
       );
@@ -1361,13 +1522,14 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
       // 3. Raw reset tokens & OTPs are NEVER logged to console or email_deliveries
       process.env.EMAIL_PROVIDER = 'mock';
       delete process.env.RESEND_API_KEY;
-      const secretResetToken = 'ab'.repeat(32);
+      delete process.env.EMAIL_FROM;
+      const secretResetOtp = '482913';
       const secretVerifyOtp = '654321';
       const secretClaimOtp = '918273';
 
       await sendPasswordResetEmail({
         to: 'secret.check@example.co.uk',
-        resetToken: secretResetToken
+        otp: secretResetOtp
       });
       await sendVerificationOtpEmail({
         to: 'secret.check@example.co.uk',
@@ -1379,12 +1541,15 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
         otp: secretClaimOtp
       });
 
-      const loggedText = logSpy.mock.calls.flat().join('\n');
+      const loggedText = [
+        ...logSpy.mock.calls.flat(),
+        ...errorSpy.mock.calls.flat()
+      ].join('\n');
       const dbDeliveriesText = JSON.stringify(
         queryAll('SELECT * FROM email_deliveries')
       );
       for (const secretVal of [
-        secretResetToken,
+        secretResetOtp,
         secretVerifyOtp,
         secretClaimOtp
       ]) {

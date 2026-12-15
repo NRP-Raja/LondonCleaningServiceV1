@@ -167,7 +167,12 @@ export function updateCleanerProfile(userId, fields = {}) {
 
 export function createCleanerWithProfile({ user, profile }) {
   return withTransaction(() => {
-    const createdUser = createUser({ ...user, role: 'cleaner' });
+    const createdUser = createUser({
+      emailVerifiedAt: new Date().toISOString(),
+      isVerified: true,
+      ...user,
+      role: 'cleaner'
+    });
     const createdProfile = createCleanerProfile({
       ...profile,
       userId: createdUser.id

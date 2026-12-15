@@ -10,6 +10,10 @@ import { runSeed } from '../src/db/seed.js';
 import { createApp } from '../src/app.js';
 import * as bookingModel from '../src/models/bookingModel.js';
 import * as userModel from '../src/models/userModel.js';
+import {
+  clearCapturedTestEmails,
+  getCapturedTestEmails
+} from '../src/services/emailService.js';
 
 const TINY_PNG_BUFFER = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -41,6 +45,7 @@ describe('RBAC, Ownership & Data Isolation', () => {
   let uploadsBefore;
 
   beforeEach(() => {
+    clearCapturedTestEmails();
     uploadsBefore = new Set(fs.readdirSync(env.uploadsDir));
     initDb(':memory:');
     runSeed();
@@ -57,7 +62,7 @@ describe('RBAC, Ownership & Data Isolation', () => {
     }
   });
 
-  it('public POST /api/auth/register ignores privileged roles and always creates a customer without password_hash', async () => {
+  it('public POST /api/auth/register ignores privileged roles and always creates an unverified customer without password_hash or session token', async () => {
     const res = await request(app).post('/api/auth/register').send({
       email: 'attacker@example.co.uk',
       password: 'Password123!',
@@ -67,19 +72,34 @@ describe('RBAC, Ownership & Data Isolation', () => {
     });
 
     expect(res.status).toBe(201);
+    expect(res.body.requiresVerification).toBe(true);
     expect(res.body.user.role).toBe('customer');
+    expect(res.body.user.is_verified).toBe(0);
     expect(res.body.user.default_postcode).toBe('SW1A 1AA');
     expect(res.body.user).not.toHaveProperty('password_hash');
-    expect(res.body.token).toBeTruthy();
+    expect(res.body.token).toBeUndefined();
+    expect(res.headers['set-cookie']).toBeUndefined();
+
+    // Verify via 6-digit OTP to obtain customer session token
+    const otpEmail = getCapturedTestEmails()
+      .filter((e) => e.type === 'email_verify' && e.to === 'attacker@example.co.uk')
+      .pop();
+    expect(otpEmail).toBeTruthy();
+    const otp = otpEmail.text.match(/\b(\d{6})\b/)[1];
+    const verifyRes = await request(app)
+      .post('/api/auth/verify-email')
+      .send({ email: 'attacker@example.co.uk', otp });
+    expect(verifyRes.status).toBe(200);
+    expect(verifyRes.body.token).toBeTruthy();
 
     const mgrRes = await request(app)
       .get('/api/manager/overview')
-      .set('Authorization', `Bearer ${res.body.token}`);
+      .set('Authorization', `Bearer ${verifyRes.body.token}`);
     expect(mgrRes.status).toBe(403);
 
     const cleanerRes = await request(app)
       .get('/api/cleaner/jobs')
-      .set('Authorization', `Bearer ${res.body.token}`);
+      .set('Authorization', `Bearer ${verifyRes.body.token}`);
     expect(cleanerRes.status).toBe(403);
 
     // Also test role: 'cleaner'

@@ -119,6 +119,13 @@ export function createAuthToken({
         ? metadata
         : JSON.stringify(metadata);
 
+  // Clean up already-used or expired rows that share the same token hash so
+  // 6-digit OTPs never collide with spent rows on the UNIQUE(token_hash) constraint.
+  execute(
+    'DELETE FROM auth_tokens WHERE token_hash = ? AND (used_at IS NOT NULL OR expires_at <= ?)',
+    [tokenHash, createdAt]
+  );
+
   const res = execute(
     `INSERT INTO auth_tokens (
       user_id, email, purpose, token_hash, metadata_json, attempts, max_attempts, expires_at, created_at

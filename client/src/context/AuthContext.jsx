@@ -38,6 +38,14 @@ export function AuthProvider({ children }) {
 
   const register = useCallback(async (payload) => {
     const data = await api.post('/api/auth/register', payload);
+    if (!data?.requiresVerification && data?.token && data?.user) {
+      setUser(data.user);
+    }
+    return data;
+  }, []);
+
+  const verifyEmail = useCallback(async ({ email, otp }) => {
+    const data = await api.post('/api/auth/verify-email', { email, otp });
     setUser(data.user);
     return data.user;
   }, []);
@@ -61,6 +69,7 @@ export function AuthProvider({ children }) {
         loading,
         login,
         register,
+        verifyEmail,
         logout,
         refreshUser,
         updateUser

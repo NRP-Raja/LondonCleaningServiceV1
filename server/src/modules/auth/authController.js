@@ -22,7 +22,7 @@ async function runWithRetryHeader(res, fn) {
 }
 
 export const register = asyncHandler(async (req, res) => {
-  const { user, token } = await authService.registerCustomer({
+  const result = await authService.registerCustomer({
     rawEmail: req.body?.email,
     password: req.body?.password,
     fullName: req.body?.full_name ?? req.body?.fullName,
@@ -34,8 +34,28 @@ export const register = asyncHandler(async (req, res) => {
     clientIp: getClientIp(req)
   });
 
-  setAuthCookie(res, token);
-  res.status(201).json({ user, token });
+  res.status(201).json(result);
+});
+
+export const verifyEmail = asyncHandler(async (req, res) => {
+  const result = authService.verifyEmailWithOtp({
+    rawEmail: req.body?.email,
+    submittedOtp: req.body?.otp ?? req.body?.code,
+    clientIp: getClientIp(req)
+  });
+
+  setAuthCookie(res, result.token);
+  res.json(result);
+});
+
+export const resendVerificationEmail = asyncHandler(async (req, res) => {
+  const result = await runWithRetryHeader(res, () =>
+    authService.resendEmailVerificationOtp({
+      rawEmail: req.body?.email,
+      clientIp: getClientIp(req)
+    })
+  );
+  return res.json(result);
 });
 
 export const login = asyncHandler(async (req, res) => {
@@ -97,10 +117,11 @@ export const forgotPassword = asyncHandler(async (req, res) => {
 });
 
 export const resetPassword = asyncHandler(async (req, res) => {
-  const result = await authService.resetPasswordWithToken({
-    rawToken: req.body?.token,
+  const result = await authService.resetPasswordWithOtp({
+    rawEmail: req.body?.email,
+    submittedOtp: req.body?.otp ?? req.body?.code ?? req.body?.token,
     newPassword:
-      req.body?.password ?? req.body?.newPassword ?? req.body?.new_password,
+      req.body?.new_password ?? req.body?.newPassword ?? req.body?.password,
     clientIp: getClientIp(req)
   });
   res.json(result);

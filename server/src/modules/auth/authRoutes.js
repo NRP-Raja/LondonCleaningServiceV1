@@ -6,6 +6,8 @@ import { authRateLimiter } from '../../middleware/rateLimit.js';
 const router = Router();
 
 router.post('/register', authRateLimiter, authController.register);
+router.post('/verify-email', authRateLimiter, authController.verifyEmail);
+router.post('/verify-email/resend', authRateLimiter, authController.resendVerificationEmail);
 router.post('/login', authRateLimiter, authController.login);
 router.post('/logout', authController.logout);
 router.get('/session', optionalAuth, authController.session);

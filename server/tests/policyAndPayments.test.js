@@ -315,7 +315,7 @@ describe('Policies, Payments, Refunds, Guest Claiming & Exports', () => {
       guestBooking.reference_code
     );
 
-    // 3. Register customer account
+    // 3. Register customer account & verify via 6-digit email OTP
     const regRes = await request(app).post('/api/auth/register').send({
       email: guestEmail,
       password: 'Password123!',
@@ -324,8 +324,18 @@ describe('Policies, Payments, Refunds, Guest Claiming & Exports', () => {
       default_postcode: 'W8 5LS'
     });
     expect(regRes.status).toBe(201);
-    const customerToken = regRes.body.token;
-    const customerId = regRes.body.user.id;
+    expect(regRes.body.requiresVerification).toBe(true);
+    const verifyEmailRecord = getCapturedTestEmails()
+      .filter((e) => e.type === 'email_verify' && e.to === guestEmail)
+      .pop();
+    expect(verifyEmailRecord).toBeTruthy();
+    const verifyOtp = verifyEmailRecord.text.match(/\b(\d{6})\b/)[1];
+    const verifyRes = await request(app)
+      .post('/api/auth/verify-email')
+      .send({ email: guestEmail, otp: verifyOtp });
+    expect(verifyRes.status).toBe(200);
+    const customerToken = verifyRes.body.token;
+    const customerId = verifyRes.body.user.id;
 
     // 4. Claim guest booking (enforced 2-step guest_claim_otp flow)
     const otpRequestRes = await request(app)

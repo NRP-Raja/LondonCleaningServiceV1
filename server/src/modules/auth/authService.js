@@ -19,6 +19,49 @@ import { validatePasswordStrength } from '../../utils/passwordPolicy.js';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+const DISPOSABLE_EMAIL_DOMAINS = new Set([
+  'mailinator.com',
+  'tempmail.com',
+  'temp-mail.org',
+  'guerrillamail.com',
+  'guerrillamail.org',
+  'guerrillamail.net',
+  '10minutemail.com',
+  '10minutemail.net',
+  'yopmail.com',
+  'throwaway.email',
+  'sharklasers.com',
+  'grr.la',
+  'dispostable.com',
+  'trashmail.com',
+  'trashmail.net',
+  'maildrop.cc',
+  'fakeinbox.com',
+  'getnada.com',
+  'mohmal.com',
+  'burnermail.io',
+  'mailnesia.com',
+  'mintemail.com',
+  'mytemp.email',
+  'tempr.email',
+  'getairmail.com',
+  'tempail.com',
+  'emailondeck.com'
+]);
+
+export function isDisposableEmailDomain(email) {
+  const parts = String(email || '').trim().toLowerCase().split('@');
+  if (parts.length !== 2 || !parts[1]) return false;
+  const domain = parts[1];
+  if (DISPOSABLE_EMAIL_DOMAINS.has(domain)) return true;
+  for (const blocked of DISPOSABLE_EMAIL_DOMAINS) {
+    if (domain.endsWith(`.${blocked}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Precomputed dummy bcrypt hash to equalize timing when logging in with unknown emails
 const DUMMY_PASSWORD_HASH = bcrypt.hashSync(
   'ThamesMayfairDummyTimingPassword!2026',
@@ -26,7 +69,7 @@ const DUMMY_PASSWORD_HASH = bcrypt.hashSync(
 );
 
 function generateSixDigitOtp() {
-  return String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
+  return String(crypto.randomInt(100_000, 1_000_000));
 }
 
 function timingSafeHexEqual(a, b) {
@@ -132,6 +175,14 @@ export async function registerCustomer({
   }
 
   const email = String(rawEmail).trim().toLowerCase();
+  if (isDisposableEmailDomain(email)) {
+    throw new AppError(
+      400,
+      'DISPOSABLE_EMAIL_NOT_ALLOWED',
+      'Please use a real personal or business email address. Disposable email domains are not permitted.'
+    );
+  }
+
   const existing = userRepository.findByEmail(email);
   if (existing) {
     throw new AppError(
@@ -142,37 +193,72 @@ export async function registerCustomer({
   }
 
   const passwordHash = await bcrypt.hash(password, 10);
+  const otp = generateSixDigitOtp();
 
   // Security rule: public registration ALWAYS forces role = 'customer'
-  const user = userRepository.createUser({
-    email,
-    passwordHash,
-    role: 'customer',
-    fullName: String(fullName).trim(),
-    phone: phone ? String(phone).trim() : null,
-    defaultAddress: defaultAddress ? String(defaultAddress).trim() : null,
-    defaultPostcode: normalizedPostcode
+  // New registrations remain unverified until the 6-digit email OTP is confirmed.
+  const user = withTransaction(() => {
+    const createdUser = userRepository.createUser({
+      email,
+      passwordHash,
+      role: 'customer',
+      fullName: String(fullName).trim(),
+      phone: phone ? String(phone).trim() : null,
+      defaultAddress: defaultAddress ? String(defaultAddress).trim() : null,
+      defaultPostcode: normalizedPostcode,
+      emailVerifiedAt: null,
+      isVerified: false
+    });
+
+    authTokenRepository.invalidateOpenTokens({
+      email: createdUser.email,
+      purpose: 'email_verify'
+    });
+    authTokenRepository.createAuthToken({
+      userId: createdUser.id,
+      email: createdUser.email,
+      purpose: 'email_verify',
+      rawToken: otp,
+      ttlSeconds: 600,
+      maxAttempts: 5
+    });
+
+    auditRepository.recordAuditLog({
+      actorUserId: createdUser.id,
+      actorRole: createdUser.role,
+      action: 'auth.register',
+      targetType: 'user',
+      targetId: createdUser.id,
+      afterState: {
+        id: createdUser.id,
+        email: createdUser.email,
+        role: createdUser.role,
+        full_name: createdUser.full_name,
+        is_verified: 0
+      },
+      metadata: {
+        ip: clientIp
+      }
+    });
+
+    return createdUser;
   });
 
-  auditRepository.recordAuditLog({
-    actorUserId: user.id,
-    actorRole: user.role,
-    action: 'auth.register',
-    targetType: 'user',
-    targetId: user.id,
-    afterState: {
-      id: user.id,
-      email: user.email,
-      role: user.role,
-      full_name: user.full_name
-    },
-    metadata: {
-      ip: clientIp
-    }
+  await emailService.sendVerificationOtpEmail({
+    to: user.email,
+    fullName: user.full_name,
+    otp,
+    expiresMinutes: 10
   });
 
-  const token = signToken(user);
-  return { user, token };
+  return {
+    ok: true,
+    requiresVerification: true,
+    email: user.email,
+    user,
+    message:
+      'Account created. Please enter the 6-digit verification code sent to your email.'
+  };
 }
 
 export async function loginUser({ email, password, clientIp = null }) {
@@ -264,6 +350,54 @@ export async function loginUser({ email, password, clientIp = null }) {
 
   loginAccountTracker.reset(normalizedEmail);
 
+  if (!authUser.is_verified && !authUser.email_verified_at) {
+    const otp = generateSixDigitOtp();
+    withTransaction(() => {
+      authTokenRepository.invalidateOpenTokens({
+        email: authUser.email,
+        purpose: 'email_verify'
+      });
+      authTokenRepository.createAuthToken({
+        userId: authUser.id,
+        email: authUser.email,
+        purpose: 'email_verify',
+        rawToken: otp,
+        ttlSeconds: 600,
+        maxAttempts: 5
+      });
+      auditRepository.recordAuditLog({
+        actorUserId: authUser.id,
+        actorRole: authUser.role,
+        action: 'auth.login_blocked_unverified',
+        targetType: 'user',
+        targetId: authUser.id,
+        reason: 'email_not_verified',
+        metadata: {
+          email: authUser.email,
+          ip: clientIp
+        }
+      });
+    });
+
+    await emailService.sendVerificationOtpEmail({
+      to: authUser.email,
+      fullName: authUser.full_name,
+      otp,
+      expiresMinutes: 10
+    });
+
+    throw new AppError(
+      403,
+      'EMAIL_NOT_VERIFIED',
+      'Your email address is not verified yet. We have sent a fresh 6-digit verification code to your email.',
+      {
+        detail: 'EMAIL_NOT_VERIFIED',
+        email: authUser.email,
+        requiresVerification: true
+      }
+    );
+  }
+
   const user = attachCleanerProfileIfNeeded(userRepository.toSafeUser(authUser));
 
   auditRepository.recordAuditLog({
@@ -340,7 +474,7 @@ export async function requestPasswordReset({ rawEmail, clientIp = null }) {
   const uniformResponse = {
     ok: true,
     message:
-      'If an active account matches that email address, password reset instructions have been sent.'
+      'If an active account matches that email address, a 6-digit password reset code has been sent.'
   };
 
   const authUser = userRepository.findAuthByEmail(cleanEmail);
@@ -358,7 +492,7 @@ export async function requestPasswordReset({ rawEmail, clientIp = null }) {
     return uniformResponse;
   }
 
-  const rawToken = crypto.randomBytes(32).toString('hex');
+  const otp = generateSixDigitOtp();
 
   withTransaction(() => {
     authTokenRepository.invalidateOpenTokens({
@@ -369,8 +503,8 @@ export async function requestPasswordReset({ rawEmail, clientIp = null }) {
       userId: authUser.id,
       email: authUser.email,
       purpose: 'password_reset',
-      rawToken,
-      ttlSeconds: 900,
+      rawToken: otp,
+      ttlSeconds: 600,
       maxAttempts: 5
     });
     auditRepository.recordAuditLog({
@@ -389,67 +523,75 @@ export async function requestPasswordReset({ rawEmail, clientIp = null }) {
   await emailService.sendPasswordResetEmail({
     to: authUser.email,
     fullName: authUser.full_name,
-    resetToken: rawToken,
-    expiresMinutes: 15
+    otp,
+    expiresMinutes: 10
   });
 
   return uniformResponse;
 }
 
-export async function resetPasswordWithToken({
-  rawToken,
+export async function resetPasswordWithOtp({
+  rawEmail,
+  submittedOtp,
   newPassword,
   clientIp = null
 }) {
-  const cleanToken = String(rawToken ?? '').trim();
+  const cleanEmail =
+    typeof rawEmail === 'string' ? rawEmail.trim().toLowerCase() : '';
 
-  if (!cleanToken) {
+  if (!cleanEmail || !EMAIL_REGEX.test(cleanEmail)) {
     throw new AppError(
       400,
-      'INVALID_OR_EXPIRED_TOKEN',
-      'Password reset token is invalid or has expired.'
+      'VALIDATION_ERROR',
+      'A valid email address is required.'
+    );
+  }
+
+  const cleanOtp =
+    submittedOtp !== undefined && submittedOtp !== null
+      ? String(submittedOtp).trim()
+      : '';
+  if (!cleanOtp) {
+    throw new AppError(
+      400,
+      'OTP_REQUIRED',
+      'A 6-digit verification code is required.'
     );
   }
 
   validatePasswordStrength(newPassword, 'Password');
 
-  const candidateToken = authTokenRepository.findTokenByRawValue({
+  const activeToken = verifySixDigitOtpOrThrow({
+    email: cleanEmail,
     purpose: 'password_reset',
-    rawToken: cleanToken
+    submittedOtp: cleanOtp
   });
-  if (!candidateToken) {
-    throw new AppError(
-      400,
-      'INVALID_OR_EXPIRED_TOKEN',
-      'Password reset token is invalid or has expired.'
-    );
-  }
 
   const passwordHash = await bcrypt.hash(newPassword, 10);
 
   withTransaction(() => {
-    const activeToken = authTokenRepository.findTokenByRawValue({
-      purpose: 'password_reset',
-      rawToken: cleanToken
+    const freshToken = authTokenRepository.findLatestActiveToken({
+      email: cleanEmail,
+      purpose: 'password_reset'
     });
-    if (!activeToken) {
+    if (!freshToken || freshToken.id !== activeToken.id) {
       throw new AppError(
         400,
-        'INVALID_OR_EXPIRED_TOKEN',
-        'Password reset token is invalid or has expired.'
+        'INVALID_OR_EXPIRED_OTP',
+        'Verification code is invalid or has expired.'
       );
     }
 
-    const user = userRepository.findAuthById(activeToken.user_id);
+    const user = userRepository.findAuthByEmail(cleanEmail);
     if (!user || !user.is_active) {
       throw new AppError(
         400,
-        'INVALID_OR_EXPIRED_TOKEN',
-        'Password reset token is invalid or has expired.'
+        'INVALID_OR_EXPIRED_OTP',
+        'Verification code is invalid or has expired.'
       );
     }
 
-    authTokenRepository.markTokenUsed(activeToken.id);
+    authTokenRepository.markTokenUsed(freshToken.id);
     authTokenRepository.invalidateOpenTokens({
       email: user.email,
       purpose: 'password_reset'
@@ -474,6 +616,8 @@ export async function resetPasswordWithToken({
     message: 'Your password has been reset. Please sign in with your new password.'
   };
 }
+
+export const resetPasswordWithToken = resetPasswordWithOtp;
 
 export async function changeUserPassword({
   userId,
@@ -544,7 +688,7 @@ export async function requestEmailVerificationOtp({ userId, clientIp = null }) {
     throw new AppError(401, 'UNAUTHORIZED', 'Account not found.');
   }
 
-  if (user.email_verified_at) {
+  if (user.is_verified || user.email_verified_at) {
     return { ok: true, alreadyVerified: true, user };
   }
 
@@ -575,7 +719,7 @@ export async function requestEmailVerificationOtp({ userId, clientIp = null }) {
       email: user.email,
       purpose: 'email_verify',
       rawToken: otp,
-      ttlSeconds: 900,
+      ttlSeconds: 600,
       maxAttempts: 5
     });
     auditRepository.recordAuditLog({
@@ -595,7 +739,7 @@ export async function requestEmailVerificationOtp({ userId, clientIp = null }) {
     to: user.email,
     fullName: user.full_name,
     otp,
-    expiresMinutes: 15
+    expiresMinutes: 10
   });
 
   return {
@@ -648,6 +792,160 @@ export function confirmEmailVerificationOtp({ reqUser, submittedOtp, clientIp = 
   return {
     ok: true,
     user: attachCleanerProfileIfNeeded(updatedUser)
+  };
+}
+
+export function verifyEmailWithOtp({ rawEmail, submittedOtp, clientIp = null }) {
+  const cleanEmail =
+    typeof rawEmail === 'string' ? rawEmail.trim().toLowerCase() : '';
+  if (!cleanEmail || !EMAIL_REGEX.test(cleanEmail)) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      'A valid email address is required.'
+    );
+  }
+
+  const activeToken = verifySixDigitOtpOrThrow({
+    email: cleanEmail,
+    purpose: 'email_verify',
+    submittedOtp
+  });
+
+  const verifiedUser = withTransaction(() => {
+    const freshToken = authTokenRepository.findLatestActiveToken({
+      email: cleanEmail,
+      purpose: 'email_verify'
+    });
+    if (!freshToken || freshToken.id !== activeToken.id) {
+      throw new AppError(
+        400,
+        'INVALID_OR_EXPIRED_OTP',
+        'Verification code is invalid or has expired.'
+      );
+    }
+
+    const authUser = userRepository.findAuthByEmail(cleanEmail);
+    if (!authUser || !authUser.is_active) {
+      throw new AppError(
+        400,
+        'INVALID_OR_EXPIRED_OTP',
+        'Verification code is invalid or has expired.'
+      );
+    }
+
+    authTokenRepository.markTokenUsed(freshToken.id);
+    authTokenRepository.invalidateOpenTokens({
+      email: authUser.email,
+      purpose: 'email_verify'
+    });
+
+    const updated = userRepository.markEmailVerified(authUser.id);
+    auditRepository.recordAuditLog({
+      actorUserId: authUser.id,
+      actorRole: authUser.role,
+      action: 'auth.email_verified',
+      targetType: 'user',
+      targetId: authUser.id,
+      metadata: {
+        email: authUser.email,
+        ip: clientIp
+      }
+    });
+    return updated;
+  });
+
+  const safeUser = attachCleanerProfileIfNeeded(verifiedUser);
+  const token = signToken(safeUser);
+
+  return {
+    ok: true,
+    user: safeUser,
+    token,
+    message: 'Email verified successfully.'
+  };
+}
+
+export async function resendEmailVerificationOtp({ rawEmail, clientIp = null }) {
+  const cleanEmail =
+    typeof rawEmail === 'string' ? rawEmail.trim().toLowerCase() : '';
+  if (!cleanEmail || !EMAIL_REGEX.test(cleanEmail)) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      'A valid email address is required.'
+    );
+  }
+
+  const uniformResponse = {
+    ok: true,
+    message:
+      'If an unverified account matches that email address, a new 6-digit verification code has been sent.'
+  };
+
+  const authUser = userRepository.findAuthByEmail(cleanEmail);
+  if (
+    !authUser ||
+    !authUser.is_active ||
+    authUser.is_verified ||
+    authUser.email_verified_at
+  ) {
+    return uniformResponse;
+  }
+
+  const cooldownRemaining = authTokenRepository.getCooldownRemainingSeconds({
+    email: authUser.email,
+    purpose: 'email_verify',
+    cooldownSeconds: 60
+  });
+  if (cooldownRemaining > 0) {
+    const err = new AppError(
+      429,
+      'COOLDOWN_ACTIVE',
+      `Please wait ${cooldownRemaining} seconds before requesting another verification code.`
+    );
+    err.retryAfterSec = cooldownRemaining;
+    throw err;
+  }
+
+  const otp = generateSixDigitOtp();
+
+  withTransaction(() => {
+    authTokenRepository.invalidateOpenTokens({
+      email: authUser.email,
+      purpose: 'email_verify'
+    });
+    authTokenRepository.createAuthToken({
+      userId: authUser.id,
+      email: authUser.email,
+      purpose: 'email_verify',
+      rawToken: otp,
+      ttlSeconds: 600,
+      maxAttempts: 5
+    });
+    auditRepository.recordAuditLog({
+      actorUserId: authUser.id,
+      actorRole: authUser.role,
+      action: 'auth.email_verify_requested',
+      targetType: 'user',
+      targetId: authUser.id,
+      metadata: {
+        email: authUser.email,
+        ip: clientIp
+      }
+    });
+  });
+
+  await emailService.sendVerificationOtpEmail({
+    to: authUser.email,
+    fullName: authUser.full_name,
+    otp,
+    expiresMinutes: 10
+  });
+
+  return {
+    ok: true,
+    message: 'A fresh 6-digit verification code has been sent to your email address.'
   };
 }
 

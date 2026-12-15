@@ -6,28 +6,38 @@ import {
   ArrowRight,
   CheckCircle2,
   KeyRound,
-  ShieldCheck
+  MailCheck
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.jsx';
-import { forgotPassword, resetPassword } from '../api/client.js';
+import {
+  forgotPassword,
+  resendEmailVerificationOtp,
+  resetPassword
+} from '../api/client.js';
 import DemoCredentialsHint from '../components/DemoCredentialsHint.jsx';
 import { getDashboardPathForRole } from '../components/ProtectedRoute.jsx';
 
 function resolveModeFromParams(modeParam) {
   if (modeParam === 'register') return 'register';
+  if (modeParam === 'verify-email') return 'verify-email';
   if (modeParam === 'reset') return 'reset';
   if (modeParam === 'forgot') return 'forgot';
   return 'login';
 }
 
+function sanitizeOtpInput(value) {
+  return String(value || '')
+    .replace(/\D/g, '')
+    .slice(0, 6);
+}
+
 export default function LoginPage() {
-  const { user, login, register } = useAuth();
+  const { user, login, register, verifyEmail } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const urlMode = searchParams.get('mode');
-  const urlToken = String(searchParams.get('token') || '').trim();
 
   const [mode, setMode] = useState(() => resolveModeFromParams(urlMode));
 
@@ -43,8 +53,12 @@ export default function LoginPage() {
     String(location.state?.referenceCode || '').trim()
   );
 
-  // Forgot & reset password state
-  const [resetToken, setResetToken] = useState(urlToken);
+  // Email verification OTP state
+  const [verificationOtp, setVerificationOtp] = useState('');
+  const [resendingVerifyOtp, setResendingVerifyOtp] = useState(false);
+
+  // Forgot & reset password state (6-digit OTP)
+  const [resetOtp, setResetOtp] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
 
@@ -55,9 +69,6 @@ export default function LoginPage() {
   useEffect(() => {
     if (urlMode === 'reset') {
       setMode('reset');
-      if (urlToken) {
-        setResetToken(urlToken);
-      }
       setError('');
     } else if (urlMode === 'register') {
       setMode('register');
@@ -65,8 +76,11 @@ export default function LoginPage() {
     } else if (urlMode === 'forgot') {
       setMode('forgot');
       setError('');
+    } else if (urlMode === 'verify-email') {
+      setMode('verify-email');
+      setError('');
     }
-  }, [urlMode, urlToken]);
+  }, [urlMode]);
 
   useEffect(() => {
     if (user) {
@@ -80,7 +94,10 @@ export default function LoginPage() {
     setMode(nextMode);
     setError('');
     setStatusMessage('');
-    if (nextMode === 'login' && (urlMode === 'reset' || urlMode === 'forgot')) {
+    if (
+      nextMode === 'login' &&
+      (urlMode === 'reset' || urlMode === 'forgot' || urlMode === 'verify-email')
+    ) {
       setSearchParams({}, { replace: true });
     }
   }
@@ -91,10 +108,72 @@ export default function LoginPage() {
     setPassword(acct.password);
   }
 
+  async function handleResendVerificationCode() {
+    const cleanEmail = email.trim();
+    if (!cleanEmail) {
+      setError('Please enter your email address first.');
+      return;
+    }
+    setError('');
+    setStatusMessage('');
+    setResendingVerifyOtp(true);
+    try {
+      const res = await resendEmailVerificationOtp(cleanEmail);
+      setStatusMessage(
+        res?.message ||
+          'A fresh 6-digit verification code has been sent to your email address.'
+      );
+    } catch (err) {
+      setError(err.message || 'Unable to resend verification code.');
+    } finally {
+      setResendingVerifyOtp(false);
+    }
+  }
+
   async function handleSubmit(e) {
     e.preventDefault();
     setError('');
     setStatusMessage('');
+
+    if (mode === 'verify-email') {
+      const cleanEmail = email.trim();
+      const cleanOtp = sanitizeOtpInput(verificationOtp);
+      if (!cleanEmail) {
+        setError('Please enter your email address.');
+        return;
+      }
+      if (!/^\d{6}$/.test(cleanOtp)) {
+        setError('Please enter the 6-digit verification code from your email.');
+        return;
+      }
+
+      setSubmitting(true);
+      try {
+        const verifiedUser = await verifyEmail({
+          email: cleanEmail,
+          otp: cleanOtp
+        });
+        const cleanGuestRef = guestRef.trim();
+        if (cleanGuestRef) {
+          navigate('/customer', {
+            replace: true,
+            state: { openClaimRef: cleanGuestRef }
+          });
+          return;
+        }
+        const target =
+          location.state?.from?.pathname ||
+          getDashboardPathForRole(verifiedUser.role);
+        navigate(target, { replace: true });
+      } catch (err) {
+        setError(
+          err.message || 'Invalid or expired verification code. Please try again.'
+        );
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
 
     if (mode === 'forgot') {
       const cleanEmail = email.trim();
@@ -105,8 +184,13 @@ export default function LoginPage() {
       setSubmitting(true);
       try {
         await forgotPassword(cleanEmail);
+        setEmail(cleanEmail);
+        setResetOtp('');
+        setNewPassword('');
+        setConfirmNewPassword('');
+        setMode('reset');
         setStatusMessage(
-          'If an active account matches that email address, password reset instructions have been sent.'
+          'If an active account matches that email address, we sent a 6-digit password reset code. Enter it below to set a new password.'
         );
       } catch (err) {
         setError(err.message || 'Unable to process password reset request.');
@@ -117,9 +201,14 @@ export default function LoginPage() {
     }
 
     if (mode === 'reset') {
-      const cleanToken = resetToken.trim();
-      if (!cleanToken) {
-        setError('Please enter your password reset token.');
+      const cleanEmail = email.trim();
+      const cleanOtp = sanitizeOtpInput(resetOtp);
+      if (!cleanEmail) {
+        setError('Please enter your email address.');
+        return;
+      }
+      if (!/^\d{6}$/.test(cleanOtp)) {
+        setError('Please enter the 6-digit OTP code from your email.');
         return;
       }
       if (newPassword.length < 12) {
@@ -132,8 +221,12 @@ export default function LoginPage() {
       }
       setSubmitting(true);
       try {
-        await resetPassword({ token: cleanToken, password: newPassword });
-        setResetToken('');
+        await resetPassword({
+          email: cleanEmail,
+          otp: cleanOtp,
+          new_password: newPassword
+        });
+        setResetOtp('');
         setNewPassword('');
         setConfirmNewPassword('');
         setPassword('');
@@ -144,7 +237,8 @@ export default function LoginPage() {
         );
       } catch (err) {
         setError(
-          err.message || 'Invalid or expired reset token. Please request a new reset link.'
+          err.message ||
+            'Invalid or expired 6-digit OTP code. Please request a new code.'
         );
       } finally {
         setSubmitting(false);
@@ -160,11 +254,14 @@ export default function LoginPage() {
     setSubmitting(true);
 
     try {
-      let signedInUser;
       if (mode === 'login') {
-        signedInUser = await login(email.trim(), password);
+        const signedInUser = await login(email.trim(), password);
+        const target =
+          location.state?.from?.pathname ||
+          getDashboardPathForRole(signedInUser.role);
+        navigate(target, { replace: true });
       } else {
-        signedInUser = await register({
+        const regResult = await register({
           email: email.trim(),
           password,
           full_name: fullName.trim(),
@@ -173,6 +270,18 @@ export default function LoginPage() {
           default_postcode: defaultPostcode.trim() || undefined
         });
 
+        if (regResult?.requiresVerification) {
+          setEmail(regResult.email || email.trim());
+          setVerificationOtp('');
+          setMode('verify-email');
+          setStatusMessage(
+            regResult.message ||
+              'Account created. Enter the 6-digit verification code sent to your email.'
+          );
+          return;
+        }
+
+        const signedInUser = regResult?.user ?? regResult;
         const cleanGuestRef = guestRef.trim();
         if (cleanGuestRef) {
           navigate('/customer', {
@@ -181,13 +290,28 @@ export default function LoginPage() {
           });
           return;
         }
+        const target =
+          location.state?.from?.pathname ||
+          getDashboardPathForRole(signedInUser.role);
+        navigate(target, { replace: true });
       }
-
-      const target =
-        location.state?.from?.pathname ||
-        getDashboardPathForRole(signedInUser.role);
-      navigate(target, { replace: true });
     } catch (err) {
+      if (
+        mode === 'login' &&
+        err?.status === 403 &&
+        err?.code === 'EMAIL_NOT_VERIFIED'
+      ) {
+        if (err?.details?.email) {
+          setEmail(err.details.email);
+        }
+        setVerificationOtp('');
+        setMode('verify-email');
+        setStatusMessage(
+          err.message ||
+            'Your email is not verified yet. We have sent a fresh 6-digit verification code to your email.'
+        );
+        return;
+      }
       setError(err.message || 'Unable to sign in. Please try again.');
     } finally {
       setSubmitting(false);
@@ -197,20 +321,24 @@ export default function LoginPage() {
   const headerTitle =
     mode === 'register'
       ? 'Create customer account'
-      : mode === 'forgot'
-        ? 'Recover your password'
-        : mode === 'reset'
-          ? 'Set a new password'
-          : 'Sign in to your account';
+      : mode === 'verify-email'
+        ? 'Verify your email'
+        : mode === 'forgot'
+          ? 'Recover your password'
+          : mode === 'reset'
+            ? 'Enter reset code'
+            : 'Sign in to your account';
 
   const headerSubtitle =
     mode === 'register'
       ? 'Manage upcoming London appointments, reschedules, and invoices.'
-      : mode === 'forgot'
-        ? 'Enter your account email and we will send reset instructions if an active account exists.'
-        : mode === 'reset'
-          ? 'Enter your reset token and choose a new password of at least 12 characters.'
-          : 'Access bookings, cleaner schedules, or Mayfair dispatch operations.';
+      : mode === 'verify-email'
+        ? 'Enter the 6-digit verification code sent to your email to activate your session.'
+        : mode === 'forgot'
+          ? 'Enter your account email to receive a 6-digit password reset code.'
+          : mode === 'reset'
+            ? 'Enter the 6-digit OTP code from your email and choose a new password.'
+            : 'Access bookings, cleaner schedules, or Mayfair dispatch operations.';
 
   return (
     <div className="auth-page">
@@ -224,7 +352,11 @@ export default function LoginPage() {
         <div className="card">
           <div className="card-body stack-md">
             {(mode === 'login' || mode === 'register') && (
-              <div className="auth-mode-tabs" role="tablist" aria-label="Authentication mode">
+              <div
+                className="auth-mode-tabs"
+                role="tablist"
+                aria-label="Authentication mode"
+              >
                 <button
                   type="button"
                   role="tab"
@@ -323,7 +455,11 @@ export default function LoginPage() {
                 </>
               )}
 
-              {(mode === 'login' || mode === 'register' || mode === 'forgot') && (
+              {(mode === 'login' ||
+                mode === 'register' ||
+                mode === 'forgot' ||
+                mode === 'verify-email' ||
+                mode === 'reset') && (
                 <div className="field">
                   <label className="label" htmlFor="auth-email">
                     Email address
@@ -395,19 +531,52 @@ export default function LoginPage() {
                 </div>
               )}
 
+              {mode === 'verify-email' && (
+                <div className="field">
+                  <label className="label" htmlFor="verify-email-otp-input">
+                    6-Digit OTP Code
+                  </label>
+                  <input
+                    id="verify-email-otp-input"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    pattern="[0-9]{6}"
+                    className="input tabular-nums"
+                    placeholder="6-digit code"
+                    value={verificationOtp}
+                    onChange={(e) =>
+                      setVerificationOtp(sanitizeOtpInput(e.target.value))
+                    }
+                    required
+                  />
+                  <span className="text-muted" style={{ fontSize: '0.78rem' }}>
+                    Codes expire after 10 minutes. Check spam/junk if you do not
+                    see it shortly.
+                  </span>
+                </div>
+              )}
+
               {mode === 'reset' && (
                 <>
                   <div className="field">
-                    <label className="label" htmlFor="reset-token-input">
-                      Password Reset Token
+                    <label className="label" htmlFor="reset-otp-input">
+                      6-Digit OTP Code
                     </label>
                     <input
-                      id="reset-token-input"
+                      id="reset-otp-input"
                       type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      pattern="[0-9]{6}"
                       className="input tabular-nums"
-                      placeholder="Paste the reset token from your email"
-                      value={resetToken}
-                      onChange={(e) => setResetToken(e.target.value)}
+                      placeholder="Enter 6-digit code"
+                      value={resetOtp}
+                      onChange={(e) =>
+                        setResetOtp(sanitizeOtpInput(e.target.value))
+                      }
                       required
                     />
                   </div>
@@ -460,9 +629,14 @@ export default function LoginPage() {
               >
                 {submitting ? (
                   'Please wait...'
+                ) : mode === 'verify-email' ? (
+                  <>
+                    <MailCheck size={17} />
+                    <span>Verify Email &amp; Sign In</span>
+                  </>
                 ) : mode === 'forgot' ? (
                   <>
-                    <span>Send Reset Instructions</span>
+                    <span>Send 6-Digit Reset Code</span>
                     <ArrowRight size={17} />
                   </>
                 ) : mode === 'reset' ? (
@@ -480,6 +654,34 @@ export default function LoginPage() {
                 )}
               </button>
 
+              {mode === 'verify-email' && (
+                <div className="cluster-between" style={{ paddingTop: '0.25rem' }}>
+                  <button
+                    id="auth-back-to-login-btn"
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => switchMode('login')}
+                  >
+                    <ArrowLeft size={15} />
+                    <span>Back to Sign In</span>
+                  </button>
+
+                  <button
+                    id="auth-resend-verify-otp-btn"
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={handleResendVerificationCode}
+                    disabled={resendingVerifyOtp}
+                  >
+                    <span>
+                      {resendingVerifyOtp
+                        ? 'Sending...'
+                        : 'Resend 6-digit code'}
+                    </span>
+                  </button>
+                </div>
+              )}
+
               {(mode === 'forgot' || mode === 'reset') && (
                 <div className="cluster-between" style={{ paddingTop: '0.25rem' }}>
                   <button
@@ -492,23 +694,14 @@ export default function LoginPage() {
                     <span>Back to Sign In</span>
                   </button>
 
-                  {mode === 'forgot' ? (
-                    <button
-                      id="auth-enter-reset-token-btn"
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => switchMode('reset')}
-                    >
-                      <span>Have a reset token?</span>
-                    </button>
-                  ) : (
+                  {mode === 'reset' && (
                     <button
                       id="auth-request-new-reset-btn"
                       type="button"
                       className="btn btn-ghost btn-sm"
                       onClick={() => switchMode('forgot')}
                     >
-                      <span>Request a new token</span>
+                      <span>Request a new code</span>
                     </button>
                   )}
                 </div>
@@ -520,13 +713,6 @@ export default function LoginPage() {
               mode === 'login' && (
                 <DemoCredentialsHint onSelect={handleDemoSelect} />
               )}
-          </div>
-
-          <div className="card-footer cluster text-sage" style={{ fontSize: '0.8rem' }}>
-            <ShieldCheck size={15} className="text-forest" />
-            <span>
-              Protected by HTTP-only session cookies and role-isolated access control.
-            </span>
           </div>
         </div>
       </div>

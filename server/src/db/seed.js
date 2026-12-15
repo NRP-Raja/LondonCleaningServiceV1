@@ -248,8 +248,8 @@ export function bootstrapInitialManager({
   const passwordHash = bcrypt.hashSync(cleanPassword, 10);
   execute(
     `INSERT INTO users (
-      email, password_hash, role, full_name, is_active
-    ) VALUES (?, ?, 'manager', ?, 1)`,
+      email, password_hash, role, full_name, email_verified_at, is_verified, is_active
+    ) VALUES (?, ?, 'manager', ?, datetime('now'), 1, 1)`,
     [cleanEmail, passwordHash, String(fullName).trim() || 'Operations Manager']
   );
 
@@ -340,8 +340,8 @@ export function runSeed({ forceDemo = false } = {}) {
     for (const u of usersData) {
       execute(
         `INSERT OR IGNORE INTO users (
-          email, password_hash, role, full_name, phone, default_address, default_postcode, email_verified_at, is_active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), 1)`,
+          email, password_hash, role, full_name, phone, default_address, default_postcode, email_verified_at, is_verified, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), 1, 1)`,
         [
           u.email,
           passwordHash,
