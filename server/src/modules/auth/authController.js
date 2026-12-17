@@ -1,5 +1,13 @@
 import * as authService from './authService.js';
 import {
+  OAUTH_STATE_COOKIE,
+  isGoogleOAuthConfigured,
+  beginGoogleOAuth,
+  exchangeGoogleCodeForProfile,
+  setOAuthStateCookie,
+  clearOAuthStateCookie
+} from './googleOAuthService.js';
+import {
   COOKIE_NAME,
   setAuthCookie,
   clearAuthCookie
@@ -63,12 +71,80 @@ export const login = asyncHandler(async (req, res) => {
     authService.loginUser({
       email: req.body?.email,
       password: req.body?.password,
+      staffOnly: Boolean(req.body?.staffOnly),
       clientIp: getClientIp(req)
     })
   );
 
   setAuthCookie(res, token);
   res.json({ user, token });
+});
+
+export const providers = asyncHandler(async (_req, res) => {
+  res.json({
+    google: isGoogleOAuthConfigured()
+  });
+});
+
+export const googleOAuthStart = asyncHandler(async (req, res) => {
+  if (!isGoogleOAuthConfigured()) {
+    return res.redirect(302, '/login?oauth_error=google_not_configured');
+  }
+
+  const { authorizationUrl, stateCookieToken } = beginGoogleOAuth(req);
+  setOAuthStateCookie(res, stateCookieToken);
+  return res.redirect(302, authorizationUrl);
+});
+
+function mapGoogleOAuthErrorCode(err) {
+  const code = String(err?.code || '');
+  if (code === 'STAFF_USE_PASSWORD_LOGIN') return 'staff_use_password';
+  if (code === 'ACCOUNT_INACTIVE') return 'account_inactive';
+  if (code === 'OAUTH_EMAIL_UNVERIFIED') return 'email_unverified';
+  if (code === 'OAUTH_INVALID_STATE') return 'invalid_state';
+  if (code === 'GOOGLE_OAUTH_NOT_CONFIGURED') return 'google_not_configured';
+  return 'oauth_failed';
+}
+
+export const googleOAuthCallback = asyncHandler(async (req, res) => {
+  const rawStateCookie = req?.cookies?.[OAUTH_STATE_COOKIE];
+  const stateCookieToken =
+    typeof rawStateCookie === 'string' && rawStateCookie.trim()
+      ? rawStateCookie.trim()
+      : null;
+
+  clearOAuthStateCookie(res);
+
+  if (req.query?.error) {
+    return res.redirect(302, '/login?oauth_error=access_denied');
+  }
+
+  if (!isGoogleOAuthConfigured()) {
+    return res.redirect(302, '/login?oauth_error=google_not_configured');
+  }
+
+  try {
+    const googleProfile = await exchangeGoogleCodeForProfile({
+      code: typeof req.query?.code === 'string' ? req.query.code : '',
+      actualState:
+        typeof req.query?.state === 'string' ? req.query.state : '',
+      stateCookieToken
+    });
+
+    const { token } = await authService.authenticateGoogleCustomer({
+      googleProfile,
+      clientIp: getClientIp(req)
+    });
+
+    setAuthCookie(res, token);
+    return res.redirect(302, '/customer');
+  } catch (err) {
+    const mappedCode = mapGoogleOAuthErrorCode(err);
+    return res.redirect(
+      302,
+      `/login?oauth_error=${encodeURIComponent(mappedCode)}`
+    );
+  }
 });
 
 export const logout = asyncHandler(async (req, res) => {

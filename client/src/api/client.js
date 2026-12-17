@@ -301,6 +301,10 @@ export const api = {
   }
 };
 
+export function getGoogleOAuthUrl() {
+  return API_BASE_URL ? `${API_BASE_URL}/api/auth/google` : '/api/auth/google';
+}
+
 export function forgotPassword(email) {
   return api.post('/api/auth/forgot-password', { email });
 }

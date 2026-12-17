@@ -4,6 +4,7 @@ import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
+  Briefcase,
   CheckCircle2,
   KeyRound,
   MailCheck
@@ -11,6 +12,7 @@ import {
 import { useAuth } from '../context/AuthContext.jsx';
 import {
   forgotPassword,
+  getGoogleOAuthUrl,
   resendEmailVerificationOtp,
   resetPassword
 } from '../api/client.js';
@@ -19,16 +21,68 @@ import { getDashboardPathForRole } from '../components/ProtectedRoute.jsx';
 
 function resolveModeFromParams(modeParam) {
   if (modeParam === 'register') return 'register';
+  if (modeParam === 'staff') return 'staff';
   if (modeParam === 'verify-email') return 'verify-email';
   if (modeParam === 'reset') return 'reset';
   if (modeParam === 'forgot') return 'forgot';
   return 'login';
 }
 
+function mapOAuthErrorCode(code) {
+  const normalized = String(code || '').trim();
+  if (!normalized) return '';
+  switch (normalized) {
+    case 'staff_use_password':
+      return 'Staff and manager accounts cannot sign in with Google. Please use Join as Staff with your email and password.';
+    case 'access_denied':
+      return 'Google sign-in was cancelled.';
+    case 'google_not_configured':
+      return 'Google Sign-In is currently unavailable in this environment. Please sign in with email and password.';
+    case 'account_inactive':
+      return 'This account has been deactivated. Please contact management.';
+    case 'email_unverified':
+      return 'Your Google account email is not verified.';
+    case 'invalid_state':
+    case 'oauth_failed':
+    default:
+      return 'Unable to complete Google sign-in. Please try again.';
+  }
+}
+
 function sanitizeOtpInput(value) {
   return String(value || '')
     .replace(/\D/g, '')
     .slice(0, 6);
+}
+
+function GoogleIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      focusable="false"
+      width="18"
+      height="18"
+      viewBox="0 0 18 18"
+      style={{ flexShrink: 0 }}
+    >
+      <path
+        fill="#4285F4"
+        d="M17.64 9.2045c0-.6381-.0573-1.2518-.1636-1.8409H9v3.4814h4.8436c-.2086 1.125-.8427 2.0782-1.7959 2.7164v2.2581h2.9087c1.7018-1.5668 2.6836-3.874 2.6836-6.615z"
+      />
+      <path
+        fill="#34A853"
+        d="M9 18c2.43 0 4.4673-.806 5.9564-2.1805l-2.9087-2.2581c-.8059.54-1.8368.859-3.0477.859-2.344 0-4.3282-1.5831-5.036-3.7104H.9574v2.3318C2.4382 15.9832 5.4818 18 9 18z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M3.964 10.71c-.18-.54-.2822-1.1168-.2822-1.71s.1023-1.17.2823-1.71V4.9582H.9573A8.9965 8.9965 0 0 0 0 9c0 1.4523.3477 2.8268.9573 4.0418L3.964 10.71z"
+      />
+      <path
+        fill="#EA4335"
+        d="M9 3.5795c1.3214 0 2.5077.4541 3.4405 1.346l2.5813-2.5814C13.4632.8918 11.426 0 9 0 5.4818 0 2.4382 2.0168.9573 4.9582L3.964 7.29C4.6718 5.1627 6.6559 3.5795 9 3.5795z"
+      />
+    </svg>
+  );
 }
 
 export default function LoginPage() {
@@ -38,6 +92,7 @@ export default function LoginPage() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   const urlMode = searchParams.get('mode');
+  const oauthError = searchParams.get('oauth_error');
 
   const [mode, setMode] = useState(() => resolveModeFromParams(urlMode));
 
@@ -63,43 +118,81 @@ export default function LoginPage() {
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
 
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState('');
+  const [googleRedirecting, setGoogleRedirecting] = useState(false);
+  const [error, setError] = useState(() => mapOAuthErrorCode(oauthError));
   const [statusMessage, setStatusMessage] = useState('');
 
+  const isBusy = submitting || googleRedirecting;
+
   useEffect(() => {
-    if (urlMode === 'reset') {
-      setMode('reset');
-      setError('');
-    } else if (urlMode === 'register') {
-      setMode('register');
-      setError('');
-    } else if (urlMode === 'forgot') {
-      setMode('forgot');
-      setError('');
-    } else if (urlMode === 'verify-email') {
-      setMode('verify-email');
-      setError('');
+    if (
+      urlMode === 'reset' ||
+      urlMode === 'register' ||
+      urlMode === 'staff' ||
+      urlMode === 'forgot' ||
+      urlMode === 'verify-email'
+    ) {
+      setMode(urlMode);
+      if (!oauthError) {
+        setError('');
+      }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [urlMode]);
+
+  useEffect(() => {
+    if (oauthError) {
+      setGoogleRedirecting(false);
+      setStatusMessage('');
+      setError(mapOAuthErrorCode(oauthError));
+    }
+  }, [oauthError]);
 
   useEffect(() => {
     if (user) {
       const target =
-        location.state?.from?.pathname || getDashboardPathForRole(user.role);
+        mode === 'staff'
+          ? getDashboardPathForRole(user.role)
+          : location.state?.from?.pathname || getDashboardPathForRole(user.role);
       navigate(target, { replace: true });
     }
-  }, [user, navigate, location.state]);
+  }, [user, mode, navigate, location.state]);
+
+  function clearOAuthErrorFromParams(nextMode = mode) {
+    const nextParams = new URLSearchParams(searchParams);
+    let changed = false;
+
+    if (nextParams.has('oauth_error')) {
+      nextParams.delete('oauth_error');
+      changed = true;
+    }
+
+    if (
+      nextParams.has('mode') &&
+      nextParams.get('mode') !== nextMode
+    ) {
+      nextParams.delete('mode');
+      changed = true;
+    }
+
+    if (changed) {
+      setSearchParams(nextParams, { replace: true });
+    }
+  }
 
   function switchMode(nextMode) {
     setMode(nextMode);
     setError('');
     setStatusMessage('');
-    if (
-      nextMode === 'login' &&
-      (urlMode === 'reset' || urlMode === 'forgot' || urlMode === 'verify-email')
-    ) {
-      setSearchParams({}, { replace: true });
-    }
+    clearOAuthErrorFromParams(nextMode);
+  }
+
+  function handleGoogleSignIn() {
+    if (isBusy) return;
+    setError('');
+    setStatusMessage('');
+    setGoogleRedirecting(true);
+    window.location.assign(getGoogleOAuthUrl());
   }
 
   function handleDemoSelect(acct) {
@@ -134,6 +227,11 @@ export default function LoginPage() {
     e.preventDefault();
     setError('');
     setStatusMessage('');
+    if (searchParams.has('oauth_error')) {
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete('oauth_error');
+      setSearchParams(nextParams, { replace: true });
+    }
 
     if (mode === 'verify-email') {
       const cleanEmail = email.trim();
@@ -254,7 +352,12 @@ export default function LoginPage() {
     setSubmitting(true);
 
     try {
-      if (mode === 'login') {
+      if (mode === 'staff') {
+        const signedInUser = await login(email.trim(), password, {
+          staffOnly: true
+        });
+        navigate(getDashboardPathForRole(signedInUser.role), { replace: true });
+      } else if (mode === 'login') {
         const signedInUser = await login(email.trim(), password);
         const target =
           location.state?.from?.pathname ||
@@ -319,26 +422,30 @@ export default function LoginPage() {
   }
 
   const headerTitle =
-    mode === 'register'
-      ? 'Create customer account'
-      : mode === 'verify-email'
-        ? 'Verify your email'
-        : mode === 'forgot'
-          ? 'Recover your password'
-          : mode === 'reset'
-            ? 'Enter reset code'
-            : 'Sign in to your account';
+    mode === 'staff'
+      ? 'Staff & Operations Sign In'
+      : mode === 'register'
+        ? 'Create customer account'
+        : mode === 'verify-email'
+          ? 'Verify your email'
+          : mode === 'forgot'
+            ? 'Recover your password'
+            : mode === 'reset'
+              ? 'Enter reset code'
+              : 'Sign in to your account';
 
   const headerSubtitle =
-    mode === 'register'
-      ? 'Manage upcoming London appointments, reschedules, and invoices.'
-      : mode === 'verify-email'
-        ? 'Enter the 6-digit verification code sent to your email to activate your session.'
-        : mode === 'forgot'
-          ? 'Enter your account email to receive a 6-digit password reset code.'
-          : mode === 'reset'
-            ? 'Enter the 6-digit OTP code from your email and choose a new password.'
-            : 'Access bookings, cleaner schedules, or Mayfair dispatch operations.';
+    mode === 'staff'
+      ? 'Sign in with your Thames & Mayfair cleaner or manager credentials.'
+      : mode === 'register'
+        ? 'Manage upcoming London appointments, reschedules, and invoices.'
+        : mode === 'verify-email'
+          ? 'Enter the 6-digit verification code sent to your email to activate your session.'
+          : mode === 'forgot'
+            ? 'Enter your account email to receive a 6-digit password reset code.'
+            : mode === 'reset'
+              ? 'Enter the 6-digit OTP code from your email and choose a new password.'
+              : 'Access bookings, cleaner schedules, or Mayfair dispatch operations.';
 
   return (
     <div className="auth-page">
@@ -363,6 +470,7 @@ export default function LoginPage() {
                   aria-selected={mode === 'login'}
                   className={`auth-mode-tab ${mode === 'login' ? 'active' : ''}`}
                   onClick={() => switchMode('login')}
+                  disabled={isBusy}
                 >
                   Sign In
                 </button>
@@ -372,6 +480,7 @@ export default function LoginPage() {
                   aria-selected={mode === 'register'}
                   className={`auth-mode-tab ${mode === 'register' ? 'active' : ''}`}
                   onClick={() => switchMode('register')}
+                  disabled={isBusy}
                 >
                   Register Customer
                 </button>
@@ -457,6 +566,7 @@ export default function LoginPage() {
 
               {(mode === 'login' ||
                 mode === 'register' ||
+                mode === 'staff' ||
                 mode === 'forgot' ||
                 mode === 'verify-email' ||
                 mode === 'reset') && (
@@ -469,7 +579,11 @@ export default function LoginPage() {
                     type="email"
                     className="input"
                     autoComplete="email"
-                    placeholder="name@example.co.uk"
+                    placeholder={
+                      mode === 'staff'
+                        ? 'name@thamesmayfair.co.uk'
+                        : 'name@example.co.uk'
+                    }
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     required
@@ -477,19 +591,20 @@ export default function LoginPage() {
                 </div>
               )}
 
-              {(mode === 'login' || mode === 'register') && (
+              {(mode === 'login' || mode === 'register' || mode === 'staff') && (
                 <div className="field">
                   <div className="cluster-between">
                     <label className="label" htmlFor="auth-password">
                       Password
                     </label>
-                    {mode === 'login' && (
+                    {(mode === 'login' || mode === 'staff') && (
                       <button
                         id="auth-forgot-password-link"
                         type="button"
                         className="btn btn-ghost btn-sm"
                         style={{ padding: '0.15rem 0.4rem', fontSize: '0.8rem' }}
                         onClick={() => switchMode('forgot')}
+                        disabled={isBusy}
                       >
                         Forgot password?
                       </button>
@@ -500,12 +615,12 @@ export default function LoginPage() {
                     type="password"
                     className="input"
                     autoComplete={
-                      mode === 'login' ? 'current-password' : 'new-password'
+                      mode === 'register' ? 'new-password' : 'current-password'
                     }
                     placeholder={
-                      mode === 'login'
-                        ? 'Enter your password'
-                        : 'Minimum 12 characters'
+                      mode === 'register'
+                        ? 'Minimum 12 characters'
+                        : 'Enter your password'
                     }
                     minLength={mode === 'register' ? 12 : undefined}
                     value={password}
@@ -625,7 +740,7 @@ export default function LoginPage() {
                 id="auth-submit-btn"
                 type="submit"
                 className="btn btn-primary btn-lg btn-block"
-                disabled={submitting}
+                disabled={isBusy}
               >
                 {submitting ? (
                   'Please wait...'
@@ -644,6 +759,11 @@ export default function LoginPage() {
                     <KeyRound size={17} />
                     <span>Reset Password</span>
                   </>
+                ) : mode === 'staff' ? (
+                  <>
+                    <span>Sign In as Staff</span>
+                    <ArrowRight size={17} />
+                  </>
                 ) : (
                   <>
                     <span>
@@ -654,6 +774,21 @@ export default function LoginPage() {
                 )}
               </button>
 
+              {mode === 'staff' && (
+                <div className="cluster-between" style={{ paddingTop: '0.25rem' }}>
+                  <button
+                    id="auth-back-to-customer-btn"
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => switchMode('login')}
+                    disabled={isBusy}
+                  >
+                    <ArrowLeft size={15} />
+                    <span>Back to Customer Sign In</span>
+                  </button>
+                </div>
+              )}
+
               {mode === 'verify-email' && (
                 <div className="cluster-between" style={{ paddingTop: '0.25rem' }}>
                   <button
@@ -661,6 +796,7 @@ export default function LoginPage() {
                     type="button"
                     className="btn btn-ghost btn-sm"
                     onClick={() => switchMode('login')}
+                    disabled={isBusy}
                   >
                     <ArrowLeft size={15} />
                     <span>Back to Sign In</span>
@@ -671,7 +807,7 @@ export default function LoginPage() {
                     type="button"
                     className="btn btn-ghost btn-sm"
                     onClick={handleResendVerificationCode}
-                    disabled={resendingVerifyOtp}
+                    disabled={isBusy || resendingVerifyOtp}
                   >
                     <span>
                       {resendingVerifyOtp
@@ -689,6 +825,7 @@ export default function LoginPage() {
                     type="button"
                     className="btn btn-ghost btn-sm"
                     onClick={() => switchMode('login')}
+                    disabled={isBusy}
                   >
                     <ArrowLeft size={15} />
                     <span>Back to Sign In</span>
@@ -700,6 +837,7 @@ export default function LoginPage() {
                       type="button"
                       className="btn btn-ghost btn-sm"
                       onClick={() => switchMode('forgot')}
+                      disabled={isBusy}
                     >
                       <span>Request a new code</span>
                     </button>
@@ -707,6 +845,40 @@ export default function LoginPage() {
                 </div>
               )}
             </form>
+
+            {(mode === 'login' || mode === 'register') && (
+              <div className="auth-alt-actions">
+                <div className="auth-divider" role="separator" aria-label="or">
+                  <span>OR</span>
+                </div>
+
+                <button
+                  id="auth-google-btn"
+                  type="button"
+                  className="btn btn-lg btn-block btn-google"
+                  onClick={handleGoogleSignIn}
+                  disabled={isBusy}
+                >
+                  <GoogleIcon />
+                  <span>
+                    {googleRedirecting
+                      ? 'Redirecting to Google...'
+                      : 'Continue with Google'}
+                  </span>
+                </button>
+
+                <button
+                  id="auth-join-staff-btn"
+                  type="button"
+                  className="btn btn-lg btn-block btn-join-staff"
+                  onClick={() => switchMode('staff')}
+                  disabled={isBusy}
+                >
+                  <Briefcase size={17} aria-hidden="true" />
+                  <span>Join as Staff</span>
+                </button>
+              </div>
+            )}
 
             {(import.meta.env.DEV ||
               import.meta.env.VITE_ENABLE_DEMO_LOGIN === 'true') &&

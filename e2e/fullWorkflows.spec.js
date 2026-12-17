@@ -138,17 +138,27 @@ test.describe('Thames & Mayfair Full Browser Workflows', () => {
     errors.assertZeroErrors();
   });
 
-  test('Journey 3: Cleaner portal active jobs, Sunday weekly availability, and Sign Out', async ({
+  test('Journey 3: Cleaner Join as Staff portal, active jobs, Sunday weekly availability, and Sign Out', async ({
     page
   }) => {
     const errors = trackBrowserErrors(page);
 
-    await signIn(
-      page,
-      'amelia.clark@thamesmayfair.co.uk',
-      'LondonClean2026!',
-      /\/cleaner$/
-    );
+    await page.goto('/login');
+    await expect(page.locator('#auth-google-btn')).toContainText('Continue with Google');
+    await expect(page.locator('#auth-join-staff-btn')).toContainText('Join as Staff');
+
+    // Switch to dedicated Staff & Operations Sign In view
+    await page.locator('#auth-join-staff-btn').click();
+    await expect(
+      page.getByRole('heading', { name: /Staff & Operations Sign In/i })
+    ).toBeVisible();
+    await expect(page.locator('#auth-back-to-customer-btn')).toBeVisible();
+    await expect(page.locator('#auth-google-btn')).toHaveCount(0);
+
+    await page.locator('#auth-email').fill('amelia.clark@thamesmayfair.co.uk');
+    await page.locator('#auth-password').fill('LondonClean2026!');
+    await page.locator('#auth-submit-btn').click();
+    await expect(page).toHaveURL(/\/cleaner$/);
 
     await expect(page.locator('#cleaner-profile-name')).toContainText('Amelia Clark');
     await expect(page.locator('#cleaner-tab-active')).toBeVisible();

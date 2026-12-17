@@ -261,7 +261,12 @@ export async function registerCustomer({
   };
 }
 
-export async function loginUser({ email, password, clientIp = null }) {
+export async function loginUser({
+  email,
+  password,
+  staffOnly = false,
+  clientIp = null
+}) {
   if (!email || !password) {
     throw new AppError(
       400,
@@ -348,6 +353,27 @@ export async function loginUser({ email, password, clientIp = null }) {
     );
   }
 
+  if (staffOnly === true && !['cleaner', 'manager'].includes(authUser.role)) {
+    auditRepository.recordAuditLog({
+      actorUserId: authUser.id,
+      actorRole: authUser.role,
+      action: 'auth.staff_login_rejected_role',
+      targetType: 'user',
+      targetId: authUser.id,
+      reason: 'staff_account_required',
+      metadata: {
+        email: normalizedEmail,
+        role: authUser.role,
+        ip: clientIp
+      }
+    });
+    throw new AppError(
+      403,
+      'STAFF_ACCOUNT_REQUIRED',
+      'This portal is for Thames & Mayfair staff and managers only. Please use Customer Sign In.'
+    );
+  }
+
   loginAccountTracker.reset(normalizedEmail);
 
   if (!authUser.is_verified && !authUser.email_verified_at) {
@@ -414,6 +440,299 @@ export async function loginUser({ email, password, clientIp = null }) {
 
   const token = signToken(user);
   return { user, token };
+}
+
+export async function authenticateGoogleCustomer({
+  googleProfile,
+  clientIp = null
+}) {
+  const sub =
+    typeof googleProfile?.sub === 'string' ? googleProfile.sub.trim() : '';
+  const cleanEmail =
+    typeof googleProfile?.email === 'string'
+      ? googleProfile.email.trim().toLowerCase()
+      : '';
+  const cleanName =
+    typeof googleProfile?.name === 'string' ? googleProfile.name.trim() : '';
+
+  if (
+    !sub ||
+    !cleanEmail ||
+    !EMAIL_REGEX.test(cleanEmail) ||
+    googleProfile?.email_verified !== true
+  ) {
+    throw new AppError(
+      403,
+      'OAUTH_EMAIL_UNVERIFIED',
+      'A verified Google account email address is required.'
+    );
+  }
+
+  const byGoogleId = userRepository.findAuthByGoogleId(sub);
+  if (byGoogleId) {
+    if (byGoogleId.role !== 'customer') {
+      auditRepository.recordAuditLog({
+        actorUserId: byGoogleId.id,
+        actorRole: byGoogleId.role,
+        action: 'auth.oauth_google_blocked_role',
+        targetType: 'user',
+        targetId: byGoogleId.id,
+        reason: 'staff_use_password_login',
+        metadata: {
+          email: byGoogleId.email,
+          ip: clientIp
+        }
+      });
+      throw new AppError(
+        403,
+        'STAFF_USE_PASSWORD_LOGIN',
+        'Staff and manager accounts must sign in with email and password.'
+      );
+    }
+
+    if (!byGoogleId.is_active) {
+      auditRepository.recordAuditLog({
+        actorUserId: byGoogleId.id,
+        actorRole: byGoogleId.role,
+        action: 'auth.login_failed',
+        targetType: 'user',
+        targetId: byGoogleId.id,
+        reason: 'account_inactive',
+        metadata: {
+          provider: 'google',
+          email: byGoogleId.email,
+          ip: clientIp
+        }
+      });
+      throw new AppError(
+        403,
+        'ACCOUNT_INACTIVE',
+        'This account has been deactivated. Please contact management.'
+      );
+    }
+
+    const safeUser =
+      !byGoogleId.is_verified || !byGoogleId.email_verified_at
+        ? userRepository.markEmailVerified(byGoogleId.id)
+        : userRepository.toSafeUser(byGoogleId);
+
+    auditRepository.recordAuditLog({
+      actorUserId: safeUser.id,
+      actorRole: safeUser.role,
+      action: 'auth.login_succeeded',
+      targetType: 'user',
+      targetId: safeUser.id,
+      metadata: {
+        provider: 'google',
+        email: safeUser.email,
+        ip: clientIp
+      }
+    });
+
+    const token = signToken(safeUser);
+    return { user: safeUser, token, isNewUser: false };
+  }
+
+  const existing = userRepository.findAuthByEmail(cleanEmail);
+  if (existing) {
+    if (existing.role !== 'customer') {
+      auditRepository.recordAuditLog({
+        actorUserId: existing.id,
+        actorRole: existing.role,
+        action: 'auth.oauth_google_blocked_role',
+        targetType: 'user',
+        targetId: existing.id,
+        reason: 'staff_use_password_login',
+        metadata: {
+          email: existing.email,
+          ip: clientIp
+        }
+      });
+      throw new AppError(
+        403,
+        'STAFF_USE_PASSWORD_LOGIN',
+        'Staff and manager accounts must sign in with email and password.'
+      );
+    }
+
+    if (!existing.is_active) {
+      auditRepository.recordAuditLog({
+        actorUserId: existing.id,
+        actorRole: existing.role,
+        action: 'auth.login_failed',
+        targetType: 'user',
+        targetId: existing.id,
+        reason: 'account_inactive',
+        metadata: {
+          provider: 'google',
+          email: existing.email,
+          ip: clientIp
+        }
+      });
+      throw new AppError(
+        403,
+        'ACCOUNT_INACTIVE',
+        'This account has been deactivated. Please contact management.'
+      );
+    }
+
+    if (existing.google_id && existing.google_id !== sub) {
+      throw new AppError(
+        409,
+        'OAUTH_ACCOUNT_CONFLICT',
+        'This email address is already linked to a different Google account.'
+      );
+    }
+
+    const linkedUser = withTransaction(() => {
+      const updated = userRepository.linkGoogleIdentity(existing.id, sub);
+      authTokenRepository.invalidateOpenTokens({
+        email: existing.email,
+        purpose: 'email_verify'
+      });
+      auditRepository.recordAuditLog({
+        actorUserId: updated.id,
+        actorRole: updated.role,
+        action: 'auth.oauth_google_linked',
+        targetType: 'user',
+        targetId: updated.id,
+        afterState: {
+          id: updated.id,
+          email: updated.email,
+          role: updated.role,
+          google_id: updated.google_id,
+          is_verified: updated.is_verified
+        },
+        metadata: {
+          provider: 'google',
+          email: updated.email,
+          ip: clientIp
+        }
+      });
+      return updated;
+    });
+
+    const token = signToken(linkedUser);
+    return { user: linkedUser, token, isNewUser: false };
+  }
+
+  if (isDisposableEmailDomain(cleanEmail)) {
+    throw new AppError(
+      400,
+      'DISPOSABLE_EMAIL_NOT_ALLOWED',
+      'Please use a real personal or business email address. Disposable email domains are not permitted.'
+    );
+  }
+
+  const randomPasswordHash = await bcrypt.hash(
+    `${crypto.randomBytes(32).toString('hex')}Aa1!`,
+    10
+  );
+  const resolvedFullName = cleanName || cleanEmail.split('@')[0] || 'Customer';
+  const verifiedAt = new Date().toISOString();
+
+  const txResult = withTransaction(() => {
+    const raceByGoogleId = userRepository.findAuthByGoogleId(sub);
+    if (raceByGoogleId) {
+      if (raceByGoogleId.role !== 'customer') {
+        throw new AppError(
+          403,
+          'STAFF_USE_PASSWORD_LOGIN',
+          'Staff and manager accounts must sign in with email and password.'
+        );
+      }
+      if (!raceByGoogleId.is_active) {
+        throw new AppError(
+          403,
+          'ACCOUNT_INACTIVE',
+          'This account has been deactivated. Please contact management.'
+        );
+      }
+      const safeRaceUser =
+        !raceByGoogleId.is_verified || !raceByGoogleId.email_verified_at
+          ? userRepository.markEmailVerified(raceByGoogleId.id)
+          : userRepository.toSafeUser(raceByGoogleId);
+      return { user: safeRaceUser, isNewUser: false };
+    }
+
+    const raceByEmail = userRepository.findAuthByEmail(cleanEmail);
+    if (raceByEmail) {
+      if (raceByEmail.role !== 'customer') {
+        throw new AppError(
+          403,
+          'STAFF_USE_PASSWORD_LOGIN',
+          'Staff and manager accounts must sign in with email and password.'
+        );
+      }
+      if (!raceByEmail.is_active) {
+        throw new AppError(
+          403,
+          'ACCOUNT_INACTIVE',
+          'This account has been deactivated. Please contact management.'
+        );
+      }
+      if (raceByEmail.google_id && raceByEmail.google_id !== sub) {
+        throw new AppError(
+          409,
+          'OAUTH_ACCOUNT_CONFLICT',
+          'This email address is already linked to a different Google account.'
+        );
+      }
+      const linked = userRepository.linkGoogleIdentity(raceByEmail.id, sub);
+      auditRepository.recordAuditLog({
+        actorUserId: linked.id,
+        actorRole: linked.role,
+        action: 'auth.oauth_google_linked',
+        targetType: 'user',
+        targetId: linked.id,
+        metadata: {
+          provider: 'google',
+          email: linked.email,
+          ip: clientIp
+        }
+      });
+      return { user: linked, isNewUser: false };
+    }
+
+    const createdUser = userRepository.createUser({
+      email: cleanEmail,
+      passwordHash: randomPasswordHash,
+      role: 'customer',
+      fullName: resolvedFullName,
+      googleId: sub,
+      isVerified: true,
+      emailVerifiedAt: verifiedAt
+    });
+
+    auditRepository.recordAuditLog({
+      actorUserId: createdUser.id,
+      actorRole: createdUser.role,
+      action: 'auth.oauth_google_register',
+      targetType: 'user',
+      targetId: createdUser.id,
+      afterState: {
+        id: createdUser.id,
+        email: createdUser.email,
+        role: createdUser.role,
+        full_name: createdUser.full_name,
+        google_id: createdUser.google_id,
+        is_verified: createdUser.is_verified
+      },
+      metadata: {
+        provider: 'google',
+        ip: clientIp
+      }
+    });
+
+    return { user: createdUser, isNewUser: true };
+  });
+
+  const token = signToken(txResult.user);
+  return {
+    user: txResult.user,
+    token,
+    isNewUser: txResult.isNewUser
+  };
 }
 
 export function logoutTokens({ bearerToken = null, cookieToken = null, clientIp = null }) {

@@ -102,6 +102,13 @@ export function createApp(options = {}) {
       const method = String(req.method || 'GET').toUpperCase();
       const isSafeMethod =
         method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+      if (
+        method === 'GET' &&
+        (req.path === '/api/auth/google' ||
+          req.path === '/api/auth/callback/google')
+      ) {
+        return callback(null, { origin: false, credentials: false });
+      }
       const authHeader = req.get('authorization') || '';
       const hasBearer = /^Bearer\s+\S+/i.test(String(authHeader).trim());
       const hasCookie = Boolean(req.cookies && req.cookies[COOKIE_NAME]);

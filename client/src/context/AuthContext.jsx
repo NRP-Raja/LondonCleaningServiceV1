@@ -30,8 +30,12 @@ export function AuthProvider({ children }) {
     });
   }, []);
 
-  const login = useCallback(async (email, password) => {
-    const data = await api.post('/api/auth/login', { email, password });
+  const login = useCallback(async (email, password, options = {}) => {
+    const data = await api.post('/api/auth/login', {
+      email,
+      password,
+      ...(options?.staffOnly ? { staffOnly: true } : {})
+    });
     setUser(data.user);
     return data.user;
   }, []);

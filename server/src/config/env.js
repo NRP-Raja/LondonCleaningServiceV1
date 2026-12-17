@@ -328,6 +328,10 @@ const reminderIntervalMs =
     ? Math.floor(parsedReminderInterval)
     : 900000;
 
+let googleClientIdOverride;
+let googleClientSecretOverride;
+let googleCallbackUrlOverride;
+
 export const env = {
   host: process.env.HOST || '0.0.0.0',
   port: Number(process.env.PORT) || 4000,
@@ -335,6 +339,33 @@ export const env = {
   isDeployed,
   jwtSecret,
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
+  get googleClientId() {
+    return googleClientIdOverride !== undefined
+      ? googleClientIdOverride
+      : String(process.env.GOOGLE_CLIENT_ID || '').trim();
+  },
+  set googleClientId(value) {
+    googleClientIdOverride =
+      value === undefined ? undefined : String(value || '').trim();
+  },
+  get googleClientSecret() {
+    return googleClientSecretOverride !== undefined
+      ? googleClientSecretOverride
+      : String(process.env.GOOGLE_CLIENT_SECRET || '').trim();
+  },
+  set googleClientSecret(value) {
+    googleClientSecretOverride =
+      value === undefined ? undefined : String(value || '').trim();
+  },
+  get googleCallbackUrl() {
+    return googleCallbackUrlOverride !== undefined
+      ? googleCallbackUrlOverride
+      : String(process.env.GOOGLE_CALLBACK_URL || '').trim();
+  },
+  set googleCallbackUrl(value) {
+    googleCallbackUrlOverride =
+      value === undefined ? undefined : String(value || '').trim();
+  },
   volumeDir,
   dbPath,
   uploadsDir,

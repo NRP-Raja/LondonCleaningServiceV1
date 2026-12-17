@@ -95,6 +95,9 @@ Set the following Railway variables:
 | `BACKUP_RETENTION_DAYS` | `30` | Retention window in days for pruning old R2 DB snapshots |
 | `REMINDER_CRON_ENABLED` | `true` | Enables the in-process appointment reminder scheduler (skipped in `NODE_ENV=test`) |
 | `REMINDER_INTERVAL_MS` | `900000` | Reminder polling interval in milliseconds (default: 15 minutes) |
+| `GOOGLE_CLIENT_ID` | `*.apps.googleusercontent.com` | Google OAuth 2.0 Client ID for Customer `"Continue with Google"` sign-in |
+| `GOOGLE_CLIENT_SECRET` | `GOCSPX-...` | Google OAuth 2.0 Client Secret (Authorized redirect URI: `https://<RAILWAY_PUBLIC_DOMAIN>/api/auth/callback/google`) |
+| `GOOGLE_CALLBACK_URL` | *(blank on Railway)* | Optional explicit callback URL override; leave blank on Railway to auto-derive from `RAILWAY_PUBLIC_DOMAIN` |
 
 *(Railway automatically injects `PORT` and `RAILWAY_PUBLIC_DOMAIN`, which the Express CORS allowlist automatically trusts over HTTPS. If you attach a custom domain such as `https://app.thamesmayfair.co.uk`, add it to `CORS_ORIGINS`.)*
 
