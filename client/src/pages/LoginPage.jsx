@@ -281,14 +281,15 @@ export default function LoginPage() {
       }
       setSubmitting(true);
       try {
-        await forgotPassword(cleanEmail);
+        const res = await forgotPassword(cleanEmail);
         setEmail(cleanEmail);
         setResetOtp('');
         setNewPassword('');
         setConfirmNewPassword('');
         setMode('reset');
         setStatusMessage(
-          'If an active account matches that email address, we sent a 6-digit password reset code. Enter it below to set a new password.'
+          res?.message ||
+            'If an account is registered with that email address, a 6-digit password reset code has been sent. The code expires in 10 minutes.'
         );
       } catch (err) {
         setError(err.message || 'Unable to process password reset request.');
@@ -429,9 +430,9 @@ export default function LoginPage() {
         : mode === 'verify-email'
           ? 'Verify your email'
           : mode === 'forgot'
-            ? 'Recover your password'
+            ? 'Forgot your password?'
             : mode === 'reset'
-              ? 'Enter reset code'
+              ? 'Reset your password'
               : 'Sign in to your account';
 
   const headerSubtitle =
@@ -442,9 +443,9 @@ export default function LoginPage() {
         : mode === 'verify-email'
           ? 'Enter the 6-digit verification code sent to your email to activate your session.'
           : mode === 'forgot'
-            ? 'Enter your account email to receive a 6-digit password reset code.'
+            ? 'Enter your registered email address and we will send a 6-digit verification code.'
             : mode === 'reset'
-              ? 'Enter the 6-digit OTP code from your email and choose a new password.'
+              ? 'Enter the 6-digit verification code sent to your email and choose a new password.'
               : 'Access bookings, cleaner schedules, or Mayfair dispatch operations.';
 
   return (

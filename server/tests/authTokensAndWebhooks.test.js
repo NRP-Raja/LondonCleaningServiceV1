@@ -142,7 +142,9 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
       STRIPE_PUBLISHABLE_KEY: process.env.STRIPE_PUBLISHABLE_KEY,
       STRIPE_WEBHOOK_SECRET: process.env.STRIPE_WEBHOOK_SECRET,
       EMAIL_PROVIDER: process.env.EMAIL_PROVIDER,
-      RESEND_API_KEY: process.env.RESEND_API_KEY
+      RESEND_API_KEY: process.env.RESEND_API_KEY,
+      EMAIL_FROM: process.env.EMAIL_FROM,
+      EMAIL_REPLY_TO: process.env.EMAIL_REPLY_TO
     };
     clearCapturedTestEmails();
     setEmailFetchImpl(null);
@@ -1556,6 +1558,95 @@ describe('Phase 4: Auth Recovery, Stripe Checkout/Webhooks, Resend, R2 & Schedul
         expect(loggedText).not.toContain(secretVal);
         expect(dbDeliveriesText).not.toContain(secretVal);
       }
+    });
+
+    it('verifies Resend env normalization, custom domain EMAIL_FROM switching without hardcoded reply_to, [RESEND-ERROR] status+body logging, and non-silent forgot-password failure recovery', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+      // 1. Railway quote-wrapped / Bearer-prefixed RESEND_API_KEY + EMAIL_FROM without EMAIL_REPLY_TO
+      process.env.EMAIL_PROVIDER = '"resend"';
+      process.env.RESEND_API_KEY = '"Bearer re_live_invalid_or_quoted_key_12345"';
+      process.env.EMAIL_FROM = '"London Cleaning Service <onboarding@resend.dev>"';
+      delete process.env.EMAIL_REPLY_TO;
+
+      // Simulate Resend 401 {"message":"API key is invalid","name":"validation_error","statusCode":401}
+      const resend401Payload = {
+        message: 'API key is invalid',
+        name: 'validation_error',
+        statusCode: 401
+      };
+      setEmailFetchImpl(async () =>
+        new Response(JSON.stringify(resend401Payload), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      );
+
+      // Forgot-password MUST NOT fail silently when Resend rejects the email
+      const failedForgotRes = await request(app)
+        .post('/api/auth/forgot-password')
+        .send({ email: 'oliver.bennett@example.co.uk' });
+      expect(failedForgotRes.status).toBe(502);
+      expect(failedForgotRes.body.error.code).toBe('EMAIL_DELIVERY_FAILED');
+
+      // Console error logs exact statusCode + responseBody without leaking the API key
+      const errLogs = errorSpy.mock.calls.flat().join('\n');
+      expect(errLogs).toContain('[RESEND-ERROR]');
+      expect(errLogs).toContain('"statusCode":401');
+      expect(errLogs).toContain('API key is invalid');
+      expect(errLogs).not.toContain('re_live_invalid_or_quoted_key_12345');
+
+      // Failed delivery invalidated the unsent token so immediate retry after fixing key + switching EMAIL_FROM to custom domain succeeds (no 60s cooldown lock!)
+      const sentPayloads = [];
+      process.env.RESEND_API_KEY = 're_live_valid_custom_domain_key_67890';
+      process.env.EMAIL_FROM =
+        'Thames & Mayfair Cleaning <no-reply@thamesmayfair.co.uk>';
+
+      setEmailFetchImpl(async (_url, init) => {
+        sentPayloads.push({
+          headers: init.headers,
+          body: JSON.parse(init.body)
+        });
+        return new Response(JSON.stringify({ id: 're_msg_custom_domain_1' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      });
+
+      const okForgotRes = await request(app)
+        .post('/api/auth/forgot-password')
+        .send({ email: 'oliver.bennett@example.co.uk' });
+      expect(okForgotRes.status).toBe(200);
+      expect(okForgotRes.body.ok).toBe(true);
+      expect(okForgotRes.body.message).toContain(
+        '6-digit password reset code has been sent'
+      );
+
+      expect(sentPayloads).toHaveLength(1);
+      expect(sentPayloads[0].headers.Authorization).toBe(
+        'Bearer re_live_valid_custom_domain_key_67890'
+      );
+      expect(sentPayloads[0].body.from).toBe(
+        'Thames & Mayfair Cleaning <no-reply@thamesmayfair.co.uk>'
+      );
+      // reply_to must NOT be hardcoded to support@example.com when EMAIL_REPLY_TO is unset
+      expect(sentPayloads[0].body.reply_to).toBeUndefined();
+
+      // Missing or @example.com EMAIL_FROM while EMAIL_PROVIDER=resend fails fast instead of silently mocking or sending from example.com
+      process.env.EMAIL_FROM = 'Thames & Mayfair Cleaning <no-reply@example.com>';
+      await expect(
+        sendPasswordResetEmail({
+          to: 'oliver.bennett@example.co.uk',
+          otp: '123456'
+        })
+      ).rejects.toMatchObject({
+        statusCode: 502,
+        code: 'EMAIL_DELIVERY_FAILED'
+      });
+
+      logSpy.mockRestore();
+      errorSpy.mockRestore();
     });
 
     it('r2Client signs AWS SigV4 requests, supports put/get/list/delete with mocked fetch, and verifies SQLite backup checksum & integrity', async () => {

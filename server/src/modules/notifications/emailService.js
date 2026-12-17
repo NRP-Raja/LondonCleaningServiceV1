@@ -1,9 +1,17 @@
-import { env, isDeployedEnv, isPlaceholderSecret } from '../../config/env.js';
+import {
+  env,
+  isDeployedEnv,
+  isPlaceholderSecret,
+  normalizeResendApiKey,
+  stripWrappingQuotes
+} from '../../config/env.js';
 import * as emailDeliveryRepository from './emailDeliveryRepository.js';
 import { AppError } from '../../middleware/validate.js';
 
 const RESEND_ENDPOINT = 'https://api.resend.com/emails';
 const DEFAULT_MAX_ATTEMPTS = 3;
+const MOCK_FALLBACK_FROM = 'Thames & Mayfair Cleaning <no-reply@example.com>';
+const MAX_LOGGED_BODY_CHARS = 2000;
 
 const capturedTestEmails = [];
 let customFetchImpl = null;
@@ -30,6 +38,19 @@ export function maskEmailForLogs(email) {
   return `${local.slice(0, 1)}***@${domain}`;
 }
 
+function maskApiKeyForDiagnostics(apiKey) {
+  const clean = String(apiKey || '').trim();
+  if (!clean) return 'unset';
+  const prefix = clean.startsWith('re_') ? 're_' : `${clean.slice(0, 2)}*`;
+  return `${prefix}*** (len=${clean.length})`;
+}
+
+function isExampleDomainAddress(address) {
+  const raw = stripWrappingQuotes(address).toLowerCase();
+  if (!raw) return false;
+  return /@example\.(com|org|net)\b/i.test(raw);
+}
+
 function escapeHtml(value) {
   return String(value ?? '')
     .replace(/&/g, '&amp;')
@@ -39,35 +60,63 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
-function resolveEmailRuntimeConfig() {
-  const currentNodeEnv = String(
+export function resolveEmailRuntimeConfig() {
+  const currentNodeEnv = stripWrappingQuotes(
     process.env.NODE_ENV || env.nodeEnv || 'development'
-  )
-    .trim()
-    .toLowerCase();
+  ).toLowerCase() || 'development';
   const deployed = isDeployedEnv(currentNodeEnv);
-  const rawProvider = String(process.env.EMAIL_PROVIDER ?? '')
-    .trim()
-    .toLowerCase();
-  const apiKey = String(
+
+  const explicitProvider = stripWrappingQuotes(
+    process.env.EMAIL_PROVIDER ?? ''
+  ).toLowerCase();
+  const apiKey = normalizeResendApiKey(
     process.env.RESEND_API_KEY ?? env.resendApiKey ?? ''
-  ).trim();
+  );
   const hasValidApiKey = Boolean(apiKey) && !isPlaceholderSecret(apiKey);
 
-  let provider = rawProvider;
-  if (!provider) {
-    provider = hasValidApiKey ? 'resend' : 'mock';
-  }
+  const provider =
+    explicitProvider ||
+    (env.emailProvider && env.emailProvider !== 'mock'
+      ? env.emailProvider
+      : hasValidApiKey
+        ? 'resend'
+        : 'mock');
+
+  const configuredFrom = stripWrappingQuotes(
+    process.env.EMAIL_FROM ?? env.emailFrom ?? ''
+  );
+  const configuredReplyTo = stripWrappingQuotes(
+    process.env.EMAIL_REPLY_TO ?? env.emailReplyTo ?? ''
+  );
+
+  // Never send placeholder @example.com reply_to addresses to Resend
+  const replyTo =
+    provider === 'resend' && isExampleDomainAddress(configuredReplyTo)
+      ? ''
+      : configuredReplyTo;
 
   return {
     currentNodeEnv,
     deployed,
+    explicitProvider,
     provider,
     apiKey,
     hasValidApiKey,
-    from: String(process.env.EMAIL_FROM ?? env.emailFrom ?? '').trim() ||
-      'Thames & Mayfair Cleaning <no-reply@example.com>',
-    replyTo: String(process.env.EMAIL_REPLY_TO ?? env.emailReplyTo ?? '').trim()
+    configuredFrom,
+    from: configuredFrom || MOCK_FALLBACK_FROM,
+    replyTo
+  };
+}
+
+export function getEmailConfigDiagnostics() {
+  const cfg = resolveEmailRuntimeConfig();
+  return {
+    provider: cfg.provider,
+    from: cfg.configuredFrom || '(unset)',
+    replyTo: cfg.replyTo || '(unset)',
+    apiKeyConfigured: cfg.hasValidApiKey,
+    apiKeyDiagnostic: maskApiKeyForDiagnostics(cfg.apiKey),
+    nodeEnv: cfg.currentNodeEnv
   };
 }
 
@@ -96,7 +145,16 @@ function captureForTestIfEnabled(record) {
 
 function logNonSensitiveEmailSummary(
   prefix,
-  { to, type, subject, bookingId, status, providerMessageId = null, from = null, error }
+  {
+    to,
+    type,
+    subject,
+    bookingId,
+    status,
+    providerMessageId = null,
+    from = null,
+    error
+  }
 ) {
   try {
     const payload = {
@@ -122,11 +180,60 @@ function logNonSensitiveEmailSummary(
   }
 }
 
+function logResendFailure({
+  statusCode,
+  statusText = null,
+  responseBody = null,
+  attempt = 1,
+  totalAttempts = 1,
+  from,
+  recipient,
+  type,
+  apiKey,
+  error
+}) {
+  try {
+    const rawBodyStr =
+      typeof responseBody === 'string'
+        ? responseBody.slice(0, MAX_LOGGED_BODY_CHARS)
+        : responseBody !== null && responseBody !== undefined
+          ? JSON.stringify(responseBody).slice(0, MAX_LOGGED_BODY_CHARS)
+          : '';
+
+    let parsedBody = null;
+    if (rawBodyStr) {
+      try {
+        parsedBody = JSON.parse(rawBodyStr);
+      } catch {
+        parsedBody = null;
+      }
+    }
+
+    const structured = {
+      timestamp: new Date().toISOString(),
+      statusCode,
+      status: statusCode,
+      ...(statusText ? { statusText } : {}),
+      attempt,
+      totalAttempts,
+      from: from || '(unset)',
+      recipientEmail: maskEmailForLogs(recipient),
+      type,
+      apiKeyDiagnostic: maskApiKeyForDiagnostics(apiKey),
+      responseBody: parsedBody ?? (rawBodyStr || null),
+      error
+    };
+
+    console.error(`[RESEND-ERROR] ${JSON.stringify(structured)}`);
+  } catch {
+    // Never let error logging throw
+  }
+}
+
 function safeRecordDelivery(entry) {
   try {
     return emailDeliveryRepository.recordEmailDelivery(entry);
   } catch (err) {
-    // Allow unit tests without DB setup to proceed cleanly while preserving DB errors when open
     if (
       String(err?.message || '').includes('no such table') ||
       String(err?.message || '').includes('database is not open')
@@ -148,27 +255,31 @@ export async function sendTransactionalEmail({
   replyTo = null,
   maxAttempts = DEFAULT_MAX_ATTEMPTS
 }) {
-  const recipient = String(to || '').trim().toLowerCase();
+  const recipient = stripWrappingQuotes(to).toLowerCase();
   if (!recipient) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Recipient email is required.');
   }
 
   const cleanType = String(type || 'transactional').trim();
-  const cleanSubject = String(subject || 'Thames & Mayfair Cleaning Notification').trim();
-  const textBody = text ?? (html ? String(html).replace(/<[^>]+>/g, ' ').trim() : cleanSubject);
+  const cleanSubject = String(
+    subject || 'Thames & Mayfair Cleaning Notification'
+  ).trim();
+  const textBody =
+    text ??
+    (html ? String(html).replace(/<[^>]+>/g, ' ').trim() : cleanSubject);
   const htmlBody =
-    html ??
-    `<p>${escapeHtml(textBody).replace(/\n/g, '<br/>')}</p>`;
+    html ?? `<p>${escapeHtml(textBody).replace(/\n/g, '<br/>')}</p>`;
 
   const cfg = resolveEmailRuntimeConfig();
-  const sender = String(from || cfg.from).trim();
-  const replyAddress = String(replyTo || cfg.replyTo).trim();
+  const explicitFrom = from !== null && from !== undefined ? stripWrappingQuotes(from) : '';
+  const sender = explicitFrom || cfg.configuredFrom;
+  const replyAddress =
+    replyTo !== null && replyTo !== undefined
+      ? stripWrappingQuotes(replyTo)
+      : cfg.replyTo;
 
-  const shouldUseMock =
-    cfg.provider === 'mock' ||
-    (cfg.provider === 'resend' && !cfg.hasValidApiKey && !cfg.deployed);
-
-  if (shouldUseMock) {
+  if (cfg.provider === 'mock') {
+    const mockSender = sender || MOCK_FALLBACK_FROM;
     const delivery = safeRecordDelivery({
       provider: 'mock',
       providerMessageId: null,
@@ -183,6 +294,7 @@ export async function sendTransactionalEmail({
 
     captureForTestIfEnabled({
       to: recipient,
+      from: mockSender,
       type: cleanType,
       subject: cleanSubject,
       html: htmlBody,
@@ -208,7 +320,15 @@ export async function sendTransactionalEmail({
   }
 
   if (cfg.provider !== 'resend') {
-    const errMessage = `Unsupported EMAIL_PROVIDER "${cfg.provider}".`;
+    const errMessage = `Unsupported EMAIL_PROVIDER "${cfg.provider}". Expected "resend" or "mock".`;
+    logResendFailure({
+      statusCode: 'config_error',
+      from: sender,
+      recipient,
+      type: cleanType,
+      apiKey: cfg.apiKey,
+      error: errMessage
+    });
     const delivery = safeRecordDelivery({
       provider: cfg.provider || 'unknown',
       recipientEmail: recipient,
@@ -223,6 +343,8 @@ export async function sendTransactionalEmail({
       ok: false,
       provider: cfg.provider,
       status: 'failed',
+      statusCode: null,
+      responseBody: null,
       error: errMessage,
       delivery
     };
@@ -230,8 +352,49 @@ export async function sendTransactionalEmail({
 
   if (!cfg.hasValidApiKey) {
     const errMessage =
-      'RESEND_API_KEY is missing or uses a placeholder value in a deployed environment.';
-    const delivery = safeRecordDelivery({
+      'RESEND_API_KEY is missing or uses a placeholder value while EMAIL_PROVIDER=resend.';
+    logResendFailure({
+      statusCode: 'config_error',
+      from: sender,
+      recipient,
+      type: cleanType,
+      apiKey: cfg.apiKey,
+      error: errMessage
+    });
+    safeRecordDelivery({
+      provider: 'resend',
+      recipientEmail: recipient,
+      type: cleanType,
+      subject: cleanSubject,
+      bookingId,
+      status: 'failed',
+      attempts: 1,
+      errorMessage: errMessage
+    });
+    logNonSensitiveEmailSummary('[EMAIL-FAILED]', {
+      to: recipient,
+      type: cleanType,
+      subject: cleanSubject,
+      bookingId,
+      status: 'failed',
+      error: errMessage
+    });
+    throw new AppError(502, 'EMAIL_DELIVERY_FAILED', errMessage);
+  }
+
+  if (!sender || isExampleDomainAddress(sender)) {
+    const errMessage = !sender
+      ? 'EMAIL_FROM is not configured while EMAIL_PROVIDER=resend. Set EMAIL_FROM in environment variables (e.g. "Thames & Mayfair Cleaning <onboarding@resend.dev>" or your verified custom domain).'
+      : `EMAIL_FROM ("${sender}") uses a placeholder @example.com domain while EMAIL_PROVIDER=resend. Set EMAIL_FROM to a verified Resend sender address.`;
+    logResendFailure({
+      statusCode: 'config_error',
+      from: sender,
+      recipient,
+      type: cleanType,
+      apiKey: cfg.apiKey,
+      error: errMessage
+    });
+    safeRecordDelivery({
       provider: 'resend',
       recipientEmail: recipient,
       type: cleanType,
@@ -259,25 +422,31 @@ export async function sendTransactionalEmail({
 
   const totalAttempts = Math.max(1, Number(maxAttempts) || DEFAULT_MAX_ATTEMPTS);
   let lastErrorMessage = 'Unknown email delivery error';
+  let lastStatusCode = null;
+  let lastResponseBody = null;
   let attemptsUsed = 0;
 
   for (let attempt = 1; attempt <= totalAttempts; attempt += 1) {
     attemptsUsed = attempt;
     try {
+      const requestPayload = {
+        from: sender,
+        to: [recipient],
+        subject: cleanSubject,
+        html: htmlBody,
+        text: textBody,
+        ...(replyAddress && !isExampleDomainAddress(replyAddress)
+          ? { reply_to: replyAddress }
+          : {})
+      };
+
       const response = await fetchImpl(RESEND_ENDPOINT, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${cfg.apiKey}`,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({
-          from: sender,
-          to: [recipient],
-          subject: cleanSubject,
-          html: htmlBody,
-          text: textBody,
-          ...(replyAddress ? { reply_to: replyAddress } : {})
-        })
+        body: JSON.stringify(requestPayload)
       });
 
       if (response.ok) {
@@ -302,6 +471,7 @@ export async function sendTransactionalEmail({
 
         captureForTestIfEnabled({
           to: recipient,
+          from: sender,
           type: cleanType,
           subject: cleanSubject,
           html: htmlBody,
@@ -337,37 +507,44 @@ export async function sendTransactionalEmail({
       } catch {
         errorBody = '';
       }
-      lastErrorMessage = `Resend HTTP ${response.status}${errorBody ? `: ${errorBody.slice(0, 300)}` : ''}`;
-      console.error(
-        `[RESEND-ERROR] ${JSON.stringify({
-          timestamp: new Date().toISOString(),
-          status: response.status,
-          attempt,
-          totalAttempts,
-          from: sender,
-          recipientEmail: maskEmailForLogs(recipient),
-          type: cleanType,
-          error: lastErrorMessage
-        })}`
-      );
+
+      lastStatusCode = response.status;
+      lastResponseBody = errorBody;
+      lastErrorMessage = `Resend HTTP ${response.status}${errorBody ? `: ${errorBody.slice(0, MAX_LOGGED_BODY_CHARS)}` : ''}`;
+
+      logResendFailure({
+        statusCode: response.status,
+        statusText: response.statusText || null,
+        responseBody: errorBody,
+        attempt,
+        totalAttempts,
+        from: sender,
+        recipient,
+        type: cleanType,
+        apiKey: cfg.apiKey,
+        error: lastErrorMessage
+      });
 
       if (!isRetryableStatus(response.status) || attempt >= totalAttempts) {
         break;
       }
     } catch (err) {
+      lastStatusCode = 'network_error';
+      lastResponseBody = null;
       lastErrorMessage = err?.message || 'Resend network request failed';
-      console.error(
-        `[RESEND-ERROR] ${JSON.stringify({
-          timestamp: new Date().toISOString(),
-          status: 'network_error',
-          attempt,
-          totalAttempts,
-          from: sender,
-          recipientEmail: maskEmailForLogs(recipient),
-          type: cleanType,
-          error: lastErrorMessage
-        })}`
-      );
+
+      logResendFailure({
+        statusCode: 'network_error',
+        responseBody: null,
+        attempt,
+        totalAttempts,
+        from: sender,
+        recipient,
+        type: cleanType,
+        apiKey: cfg.apiKey,
+        error: lastErrorMessage
+      });
+
       if (attempt >= totalAttempts) {
         break;
       }
@@ -394,6 +571,7 @@ export async function sendTransactionalEmail({
     subject: cleanSubject,
     bookingId,
     status: 'failed',
+    from: sender,
     error: lastErrorMessage
   });
 
@@ -401,6 +579,8 @@ export async function sendTransactionalEmail({
     ok: false,
     provider: 'resend',
     status: 'failed',
+    statusCode: lastStatusCode,
+    responseBody: lastResponseBody,
     attempts: attemptsUsed,
     error: lastErrorMessage,
     delivery

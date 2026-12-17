@@ -139,6 +139,47 @@ function attachCleanerProfileIfNeeded(user) {
   return copy;
 }
 
+async function deliverOtpEmailOrThrow(
+  sendFn,
+  {
+    tokenId = null,
+    email,
+    purpose,
+    referenceCode = null,
+    failureMessage = 'We could not send the verification code email right now. Please try again shortly.'
+  }
+) {
+  const rollbackUnsentToken = () => {
+    if (tokenId) {
+      authTokenRepository.deleteAuthTokenById(tokenId);
+    } else {
+      authTokenRepository.invalidateOpenTokens({
+        email,
+        purpose,
+        referenceCode
+      });
+    }
+  };
+
+  let delivery;
+  try {
+    delivery = await sendFn();
+  } catch (err) {
+    rollbackUnsentToken();
+    if (err instanceof AppError) {
+      throw err;
+    }
+    throw new AppError(502, 'EMAIL_DELIVERY_FAILED', failureMessage);
+  }
+
+  if (!delivery || !delivery.ok) {
+    rollbackUnsentToken();
+    throw new AppError(502, 'EMAIL_DELIVERY_FAILED', failureMessage);
+  }
+
+  return delivery;
+}
+
 export async function registerCustomer({
   rawEmail,
   password,
@@ -197,7 +238,7 @@ export async function registerCustomer({
 
   // Security rule: public registration ALWAYS forces role = 'customer'
   // New registrations remain unverified until the 6-digit email OTP is confirmed.
-  const user = withTransaction(() => {
+  const { user, createdToken } = withTransaction(() => {
     const createdUser = userRepository.createUser({
       email,
       passwordHash,
@@ -214,7 +255,7 @@ export async function registerCustomer({
       email: createdUser.email,
       purpose: 'email_verify'
     });
-    authTokenRepository.createAuthToken({
+    const tokenRow = authTokenRepository.createAuthToken({
       userId: createdUser.id,
       email: createdUser.email,
       purpose: 'email_verify',
@@ -241,15 +282,25 @@ export async function registerCustomer({
       }
     });
 
-    return createdUser;
+    return { user: createdUser, createdToken: tokenRow };
   });
 
-  await emailService.sendVerificationOtpEmail({
-    to: user.email,
-    fullName: user.full_name,
-    otp,
-    expiresMinutes: 10
-  });
+  await deliverOtpEmailOrThrow(
+    () =>
+      emailService.sendVerificationOtpEmail({
+        to: user.email,
+        fullName: user.full_name,
+        otp,
+        expiresMinutes: 10
+      }),
+    {
+      tokenId: createdToken?.id,
+      email: user.email,
+      purpose: 'email_verify',
+      failureMessage:
+        'Your account was created, but we could not send the verification email right now. Please try signing in or resending the code shortly.'
+    }
+  );
 
   return {
     ok: true,
@@ -378,12 +429,12 @@ export async function loginUser({
 
   if (!authUser.is_verified && !authUser.email_verified_at) {
     const otp = generateSixDigitOtp();
-    withTransaction(() => {
+    const createdToken = withTransaction(() => {
       authTokenRepository.invalidateOpenTokens({
         email: authUser.email,
         purpose: 'email_verify'
       });
-      authTokenRepository.createAuthToken({
+      const tokenRow = authTokenRepository.createAuthToken({
         userId: authUser.id,
         email: authUser.email,
         purpose: 'email_verify',
@@ -403,14 +454,25 @@ export async function loginUser({
           ip: clientIp
         }
       });
+      return tokenRow;
     });
 
-    await emailService.sendVerificationOtpEmail({
-      to: authUser.email,
-      fullName: authUser.full_name,
-      otp,
-      expiresMinutes: 10
-    });
+    await deliverOtpEmailOrThrow(
+      () =>
+        emailService.sendVerificationOtpEmail({
+          to: authUser.email,
+          fullName: authUser.full_name,
+          otp,
+          expiresMinutes: 10
+        }),
+      {
+        tokenId: createdToken?.id,
+        email: authUser.email,
+        purpose: 'email_verify',
+        failureMessage:
+          'Your email is not verified yet, and we could not send a verification code right now. Please try again shortly.'
+      }
+    );
 
     throw new AppError(
       403,
@@ -793,7 +855,7 @@ export async function requestPasswordReset({ rawEmail, clientIp = null }) {
   const uniformResponse = {
     ok: true,
     message:
-      'If an active account matches that email address, a 6-digit password reset code has been sent.'
+      'If an account is registered with that email address, a 6-digit password reset code has been sent. The code expires in 10 minutes.'
   };
 
   const authUser = userRepository.findAuthByEmail(cleanEmail);
@@ -813,12 +875,12 @@ export async function requestPasswordReset({ rawEmail, clientIp = null }) {
 
   const otp = generateSixDigitOtp();
 
-  withTransaction(() => {
+  const createdToken = withTransaction(() => {
     authTokenRepository.invalidateOpenTokens({
       email: authUser.email,
       purpose: 'password_reset'
     });
-    authTokenRepository.createAuthToken({
+    const tokenRow = authTokenRepository.createAuthToken({
       userId: authUser.id,
       email: authUser.email,
       purpose: 'password_reset',
@@ -837,14 +899,25 @@ export async function requestPasswordReset({ rawEmail, clientIp = null }) {
         ip: clientIp
       }
     });
+    return tokenRow;
   });
 
-  await emailService.sendPasswordResetEmail({
-    to: authUser.email,
-    fullName: authUser.full_name,
-    otp,
-    expiresMinutes: 10
-  });
+  await deliverOtpEmailOrThrow(
+    () =>
+      emailService.sendPasswordResetEmail({
+        to: authUser.email,
+        fullName: authUser.full_name,
+        otp,
+        expiresMinutes: 10
+      }),
+    {
+      tokenId: createdToken?.id,
+      email: authUser.email,
+      purpose: 'password_reset',
+      failureMessage:
+        'We could not send the password reset code right now. Please try again in a moment.'
+    }
+  );
 
   return uniformResponse;
 }
@@ -1028,12 +1101,12 @@ export async function requestEmailVerificationOtp({ userId, clientIp = null }) {
 
   const otp = generateSixDigitOtp();
 
-  withTransaction(() => {
+  const createdToken = withTransaction(() => {
     authTokenRepository.invalidateOpenTokens({
       email: user.email,
       purpose: 'email_verify'
     });
-    authTokenRepository.createAuthToken({
+    const tokenRow = authTokenRepository.createAuthToken({
       userId: user.id,
       email: user.email,
       purpose: 'email_verify',
@@ -1052,14 +1125,25 @@ export async function requestEmailVerificationOtp({ userId, clientIp = null }) {
         ip: clientIp
       }
     });
+    return tokenRow;
   });
 
-  await emailService.sendVerificationOtpEmail({
-    to: user.email,
-    fullName: user.full_name,
-    otp,
-    expiresMinutes: 10
-  });
+  await deliverOtpEmailOrThrow(
+    () =>
+      emailService.sendVerificationOtpEmail({
+        to: user.email,
+        fullName: user.full_name,
+        otp,
+        expiresMinutes: 10
+      }),
+    {
+      tokenId: createdToken?.id,
+      email: user.email,
+      purpose: 'email_verify',
+      failureMessage:
+        'We could not send the verification code email right now. Please try again shortly.'
+    }
+  );
 
   return {
     ok: true,
@@ -1229,12 +1313,12 @@ export async function resendEmailVerificationOtp({ rawEmail, clientIp = null }) 
 
   const otp = generateSixDigitOtp();
 
-  withTransaction(() => {
+  const createdToken = withTransaction(() => {
     authTokenRepository.invalidateOpenTokens({
       email: authUser.email,
       purpose: 'email_verify'
     });
-    authTokenRepository.createAuthToken({
+    const tokenRow = authTokenRepository.createAuthToken({
       userId: authUser.id,
       email: authUser.email,
       purpose: 'email_verify',
@@ -1253,14 +1337,25 @@ export async function resendEmailVerificationOtp({ rawEmail, clientIp = null }) 
         ip: clientIp
       }
     });
+    return tokenRow;
   });
 
-  await emailService.sendVerificationOtpEmail({
-    to: authUser.email,
-    fullName: authUser.full_name,
-    otp,
-    expiresMinutes: 10
-  });
+  await deliverOtpEmailOrThrow(
+    () =>
+      emailService.sendVerificationOtpEmail({
+        to: authUser.email,
+        fullName: authUser.full_name,
+        otp,
+        expiresMinutes: 10
+      }),
+    {
+      tokenId: createdToken?.id,
+      email: authUser.email,
+      purpose: 'email_verify',
+      failureMessage:
+        'We could not send the verification code email right now. Please try again shortly.'
+    }
+  );
 
   return {
     ok: true,
@@ -1340,13 +1435,13 @@ export async function requestGuestClaimOtp({
 
   const otp = generateSixDigitOtp();
 
-  withTransaction(() => {
+  const createdToken = withTransaction(() => {
     authTokenRepository.invalidateOpenTokens({
       email: ownEmail,
       purpose: 'guest_claim_otp',
       referenceCode
     });
-    authTokenRepository.createAuthToken({
+    const tokenRow = authTokenRepository.createAuthToken({
       userId: reqUser.id,
       email: ownEmail,
       purpose: 'guest_claim_otp',
@@ -1366,15 +1461,27 @@ export async function requestGuestClaimOtp({
         ip: clientIp
       }
     });
+    return tokenRow;
   });
 
-  await emailService.sendGuestClaimOtpEmail({
-    to: ownEmail,
-    fullName: reqUser.full_name,
-    referenceCode,
-    otp,
-    expiresMinutes: 15
-  });
+  await deliverOtpEmailOrThrow(
+    () =>
+      emailService.sendGuestClaimOtpEmail({
+        to: ownEmail,
+        fullName: reqUser.full_name,
+        referenceCode,
+        otp,
+        expiresMinutes: 15
+      }),
+    {
+      tokenId: createdToken?.id,
+      email: ownEmail,
+      purpose: 'guest_claim_otp',
+      referenceCode,
+      failureMessage:
+        'We could not send the booking claim verification code right now. Please try again shortly.'
+    }
+  );
 
   return uniformResponse;
 }

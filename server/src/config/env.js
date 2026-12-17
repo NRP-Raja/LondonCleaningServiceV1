@@ -31,10 +31,30 @@ const PLACEHOLDER_SECRET_PATTERNS = [
 ];
 
 export function isPlaceholderSecret(value) {
-  const trimmed = String(value || '').trim();
+  const trimmed = stripWrappingQuotes(value);
   if (!trimmed) return true;
   if (WEAK_SECRETS.has(trimmed.toLowerCase())) return true;
   return PLACEHOLDER_SECRET_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+export function stripWrappingQuotes(value) {
+  let trimmed = String(value ?? '').trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+export function normalizeResendApiKey(value) {
+  let cleaned = stripWrappingQuotes(value);
+  if (/^bearer\s+/i.test(cleaned)) {
+    cleaned = stripWrappingQuotes(cleaned.replace(/^bearer\s+/i, ''));
+  }
+  return cleaned;
 }
 
 export function isDeployedEnv(currentEnv = 'development') {
@@ -302,13 +322,17 @@ const paymentProvider =
     ? 'stripe'
     : 'simulated');
 
-const rawEmailProvider = String(process.env.EMAIL_PROVIDER || '')
-  .trim()
-  .toLowerCase();
-const resendApiKey = String(process.env.RESEND_API_KEY || '').trim();
-const emailProvider =
-  rawEmailProvider ||
-  (resendApiKey && !isPlaceholderSecret(resendApiKey) ? 'resend' : 'mock');
+let emailProviderOverride;
+let resendApiKeyOverride;
+let emailFromOverride;
+let emailReplyToOverride;
+
+function resolveEmailProviderFromEnv(envVars = process.env) {
+  const raw = stripWrappingQuotes(envVars?.EMAIL_PROVIDER).toLowerCase();
+  if (raw) return raw;
+  const key = normalizeResendApiKey(envVars?.RESEND_API_KEY);
+  return key && !isPlaceholderSecret(key) ? 'resend' : 'mock';
+}
 
 const r2AccountId = String(process.env.R2_ACCOUNT_ID || '').trim();
 const r2EndpointRaw = String(process.env.R2_ENDPOINT || '').trim();
@@ -380,14 +404,42 @@ export const env = {
   stripeSecretKey,
   stripePublishableKey,
   stripeWebhookSecret,
-  emailProvider,
-  resendApiKey,
-  emailFrom: String(
-    process.env.EMAIL_FROM || 'Thames & Mayfair Cleaning <no-reply@example.com>'
-  ).trim(),
-  emailReplyTo: String(
-    process.env.EMAIL_REPLY_TO || 'support@example.com'
-  ).trim(),
+  get emailProvider() {
+    return emailProviderOverride !== undefined
+      ? emailProviderOverride
+      : resolveEmailProviderFromEnv(process.env);
+  },
+  set emailProvider(value) {
+    emailProviderOverride =
+      value === undefined ? undefined : stripWrappingQuotes(value).toLowerCase();
+  },
+  get resendApiKey() {
+    return resendApiKeyOverride !== undefined
+      ? resendApiKeyOverride
+      : normalizeResendApiKey(process.env.RESEND_API_KEY);
+  },
+  set resendApiKey(value) {
+    resendApiKeyOverride =
+      value === undefined ? undefined : normalizeResendApiKey(value);
+  },
+  get emailFrom() {
+    return emailFromOverride !== undefined
+      ? emailFromOverride
+      : stripWrappingQuotes(process.env.EMAIL_FROM);
+  },
+  set emailFrom(value) {
+    emailFromOverride =
+      value === undefined ? undefined : stripWrappingQuotes(value);
+  },
+  get emailReplyTo() {
+    return emailReplyToOverride !== undefined
+      ? emailReplyToOverride
+      : stripWrappingQuotes(process.env.EMAIL_REPLY_TO);
+  },
+  set emailReplyTo(value) {
+    emailReplyToOverride =
+      value === undefined ? undefined : stripWrappingQuotes(value);
+  },
   r2: {
     accountId: r2AccountId,
     accessKeyId: String(process.env.R2_ACCESS_KEY_ID || '').trim(),

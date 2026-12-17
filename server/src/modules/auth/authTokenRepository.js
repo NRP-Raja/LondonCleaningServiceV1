@@ -214,6 +214,12 @@ export function markTokenUsed(id) {
   return formatTokenRow(row);
 }
 
+export function deleteAuthTokenById(id) {
+  if (!id) return 0;
+  const res = execute('DELETE FROM auth_tokens WHERE id = ?', [id]);
+  return res.changes;
+}
+
 export function pruneExpiredTokens() {
   const nowIso = new Date().toISOString();
   const res = execute('DELETE FROM auth_tokens WHERE expires_at <= ?', [

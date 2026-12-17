@@ -5,6 +5,7 @@ import { checkpointAndCloseDb } from './config/db.js';
 import { runMigrations } from './db/migrate.js';
 import { bootstrapInitialManager, seedBaseline } from './db/seed.js';
 import { createApp } from './app.js';
+import { getEmailConfigDiagnostics } from './modules/notifications/emailService.js';
 import {
   startReminderScheduler,
   stopReminderScheduler
@@ -12,6 +13,11 @@ import {
 
 export function startServer() {
   validatePaymentConfig(process.env, env.nodeEnv);
+  if (env.nodeEnv !== 'test') {
+    console.log(
+      `[EMAIL-CONFIG] ${JSON.stringify(getEmailConfigDiagnostics())}`
+    );
+  }
   fs.mkdirSync(env.uploadsDir, { recursive: true });
   runMigrations();
   seedBaseline();
